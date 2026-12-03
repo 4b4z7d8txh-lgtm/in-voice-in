@@ -91,3 +91,82 @@ tr.clickable:hover { background: var(--bg); }
   main { margin: 0; max-width: none; padding: 0; }
   .invoice-doc { border: none; padding: 0; }
 }
+
+/* ---------- Sync status, dialogs, toasts ---------- */
+:root { color-scheme: light; }
+.brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.sync { font-size: 12px; color: var(--muted); }
+.sync[data-s=saving], .sync[data-s=syncing] { color: var(--warn); }
+.sync[data-s=error], .sync[data-s=full], .sync[data-s=offline] { color: var(--danger); }
+.sync:empty { display: none; }
+
+button.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+button:disabled { opacity: .6; cursor: progress; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+.modal {
+  position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 16px;
+  background: rgba(20, 24, 33, .45);
+}
+.dialog { background: var(--card); border-radius: 12px; padding: 20px; width: min(420px, 100%); box-shadow: 0 10px 40px rgba(0,0,0,.2); }
+.dialog p { margin: 0 0 18px; }
+
+.toast {
+  position: fixed; left: 50%; bottom: max(20px, env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 60;
+  background: var(--text); color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 14px;
+  max-width: calc(100vw - 32px);
+}
+
+
+/* ---------- Phones ---------- */
+@media (max-width: 640px) {
+  input, select, textarea { font-size: 16px; } /* stops iOS zooming on focus */
+  button, .btn { min-height: 44px; }
+  button.link { min-height: 40px; }
+  .topbar { padding: 10px 14px; }
+  .topbar nav { width: 100%; }
+  .topbar nav button { flex: 1; }
+  main { margin: 14px auto; padding: 0 10px; }
+  .card { padding: 14px; }
+  .stats { grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat .value { font-size: 17px; }
+  .totals { width: 100%; }
+
+  /* Lists become cards */
+  table.list thead { display: none; }
+  table.list tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 12px 4px; border-bottom: 1px solid var(--border); }
+  table.list td { border: none; padding: 0; }
+  .inv-list td:nth-child(1) { order: 1; }
+  .inv-list td:nth-child(6) { order: 2; text-align: right; font-weight: 600; }
+  .inv-list td:nth-child(2) { order: 3; }
+  .inv-list td:nth-child(5) { order: 4; text-align: right; }
+  .inv-list td:nth-child(3) { order: 5; font-size: 13px; color: var(--muted); }
+  .inv-list td:nth-child(3)::before { content: "Issued "; }
+  .inv-list td:nth-child(4) { order: 6; font-size: 13px; color: var(--muted); text-align: right; }
+  .inv-list td:nth-child(4)::before { content: "Due "; }
+  .client-list td:nth-child(2) { grid-column: 1; grid-row: 2; font-size: 13px; color: var(--muted); }
+  .client-list td:nth-child(3) { grid-column: 2; grid-row: 2; font-size: 13px; color: var(--muted); }
+  .client-list td:nth-child(3)::after { content: " invoices"; }
+  .client-list td:nth-child(4) { grid-column: 2; grid-row: 1; }
+
+  /* Line-item editor: description on its own line, numbers below */
+  table.items thead { display: none; }
+  table.items tr { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 6px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  table.items td { border: none; padding: 0; }
+  table.items td:first-child { grid-column: 1 / -1; }
+  table.items td input { width: 100% !important; }
+  table.items td.amount { align-self: center; font-weight: 600; }
+  table.items td:nth-child(2)::before { content: "Qty"; display: block; font-size: 12px; color: var(--muted); }
+  table.items td:nth-child(3)::before { content: "Price"; display: block; font-size: 12px; color: var(--muted); }
+  table.items td.amount::before { content: "Amount"; display: block; font-size: 12px; color: var(--muted); font-weight: 400; }
+  table.items td:last-child { align-self: end; }
+
+  /* Invoice document */
+  .invoice-doc { padding: 18px; }
+  .invoice-doc .head, .invoice-doc .parties { flex-direction: column; gap: 16px; }
+  .invoice-doc .head > div:last-child, .invoice-doc .parties > div:last-child { text-align: left !important; }
+  .invoice-doc table { font-size: 13px; }
+  .invoice-doc th, .invoice-doc td { padding: 8px 4px; }
+}

@@ -16,13 +16,16 @@ python3 -m http.server 8000   # then visit http://localhost:8000
 - **Dashboard:** totals for outstanding, overdue and paid amounts, and a status filter.
 - **Clients:** name, email and address, with each client's invoice count and total billed.
 - **Settings:** your business details, default tax rate, payment terms, invoice number prefix and default notes.
-- **Print / Save PDF:** a clean printable layout that uses the browser's print dialog.
+- **PDF:** print or save from the browser's print dialog, or (when hosted) download a generated PDF.
 - **Duplicate** an invoice to bill the same work again.
 - **Backup:** export and import all data as JSON.
 
 ## Data
 
-All data is saved in the browser's `localStorage`, on this device only. Use **Settings → Export backup** to keep a copy or to move to another device.
+- **Opened as a local file or from your own server:** data is saved in the browser's `localStorage`, on that device only.
+- **Hosted as a Claude artifact:** data is also saved to private, per-user cloud storage (`data/users/<id>/…`), so it syncs across your devices. Only you can read it. Invoices download as PDFs through the viewer.
+
+Use **Settings → Export backup** to keep your own copy.
 
 ## Files
 

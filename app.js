@@ -1,9 +1,12 @@
-/* In-Voice-In: a small invoicing app. All data is stored in the browser (localStorage). */
+/* In-Voice-In: a small invoicing app.
+ * Data is cached in the browser (localStorage). When the page is hosted as a Claude artifact,
+ * it is also synced to private per-user cloud storage, so it follows you between devices. */
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'in-voice-in:v1';
   const app = document.getElementById('app');
+  const HOSTED = !!(window.claude && typeof window.claude.use === 'function');
 
   // ---------- State ----------
 
@@ -18,25 +21,345 @@
     invoices: [],
   });
 
-  function load() {
+  function normalize(data) {
+    const base = defaultState();
+    data = data || {};
+    return {
+      settings: Object.assign(base.settings, data.settings),
+      clients: Array.isArray(data.clients) ? data.clients : [],
+      invoices: Array.isArray(data.invoices) ? data.invoices : [],
+    };
+  }
+
+  function loadLocal() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return defaultState();
-      const data = JSON.parse(raw);
-      const base = defaultState();
-      return {
-        settings: Object.assign(base.settings, data.settings),
-        clients: Array.isArray(data.clients) ? data.clients : [],
-        invoices: Array.isArray(data.invoices) ? data.invoices : [],
-      };
+      return raw ? normalize(JSON.parse(raw)) : defaultState();
     } catch (e) {
-      console.error('Could not load saved data', e);
       return defaultState();
     }
   }
 
-  let state = load();
-  const save = () => localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  let state = loadLocal();
+
+  function save() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage unavailable */ }
+    cloud.schedule();
+  }
+
+  // ---------- Cloud sync (hosted only) ----------
+  // Layout: data/users/<id>/profile  -> { settings, clients }
+  //         data/users/<id>/inv_<x>  -> one invoice per document
+
+  const cloud = {
+    col: null,          // the viewer's private collection, once connected
+    ready: false,       // first load from the cloud has finished
+    synced: new Map(),  // docId -> JSON last written/read
+    timer: null,
+    flushing: false,
+    again: false,
+
+    docsFromState() {
+      const m = new Map();
+      m.set('profile', { settings: state.settings, clients: state.clients });
+      state.invoices.forEach((inv) => m.set('inv_' + inv.id, inv));
+      return m;
+    },
+
+    stateFromDocs(docs) {
+      let profile = {};
+      const invoices = [];
+      docs.forEach((d) => {
+        const body = d.data();
+        if (d.id === 'profile') profile = body;
+        else if (d.id.startsWith('inv_') && body && body.id) invoices.push(JSON.parse(JSON.stringify(body)));
+      });
+      // Newest first (by issue date, then number)
+      invoices.sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || '') || (b.number || '').localeCompare(a.number || ''));
+      return normalize({ settings: profile.settings, clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices });
+    },
+
+    async connect() {
+      if (!HOSTED) return setStatus('local');
+      setStatus('syncing');
+      const timeout = setTimeout(() => { if (!this.ready) setStatus('offline'); }, 10000);
+      try {
+        const [db, user] = await Promise.all([window.claude.use('db'), window.claude.use('user')]);
+        const id = db && user ? await user.id() : null;
+        if (!id) { clearTimeout(timeout); return setStatus('local'); }
+        this.col = db.collection('data/users/' + id);
+        await this.pull(true);
+        clearTimeout(timeout);
+      } catch (e) {
+        clearTimeout(timeout);
+        console.error('Cloud sync unavailable', e);
+        setStatus('offline');
+      }
+    },
+
+    async pull(initial) {
+      const snap = await this.col.get();
+      if (snap.empty) {
+        // Nothing in the cloud yet: upload whatever is on this device.
+        this.ready = true;
+        if (initial && (state.invoices.length || state.clients.length || state.settings.name)) this.schedule(0);
+        else setStatus('saved');
+        return;
+      }
+      state = this.stateFromDocs(snap.docs);
+      this.synced = new Map(snap.docs.map((d) => [d.id, JSON.stringify(d.data())]));
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+      this.ready = true;
+      setStatus('saved');
+      route();
+    },
+
+    schedule(delay) {
+      if (!this.col || !this.ready) return;
+      setStatus('saving');
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.flush(), delay == null ? 700 : delay);
+    },
+
+    async flush() {
+      if (this.flushing) { this.again = true; return; }
+      this.flushing = true;
+      try {
+        const want = this.docsFromState();
+        for (const [docId, body] of want) {
+          const json = JSON.stringify(body);
+          if (this.synced.get(docId) === json) continue;
+          await this.write(() => this.col.doc(docId).set(JSON.parse(json)));
+          this.synced.set(docId, json);
+        }
+        for (const docId of [...this.synced.keys()]) {
+          if (want.has(docId)) continue;
+          await this.write(() => this.col.doc(docId).delete());
+          this.synced.delete(docId);
+        }
+        setStatus('saved');
+      } catch (e) {
+        console.error('Cloud save failed', e);
+        setStatus(e && e.code === 'quota_exceeded' ? 'full' : 'error');
+      } finally {
+        this.flushing = false;
+        if (this.again) { this.again = false; this.flush(); }
+      }
+    },
+
+    async write(fn) {
+      try { return await fn(); } catch (e) {
+        if (e && e.code === 'unavailable') {
+          await new Promise((r) => setTimeout(r, 500 + Math.random() * 1000));
+          return fn();
+        }
+        throw e;
+      }
+    },
+
+    // Pick up changes made on another device when this one comes back to the foreground.
+    async refresh() {
+      if (!this.col || !this.ready || this.flushing || status !== 'saved') return; // never drop unsaved edits
+      if (currentPath().split('/')[2] === 'edit' || document.querySelector('.modal')) return;
+      try { await this.pull(false); } catch (e) { /* keep local copy */ }
+    },
+  };
+
+  let status = 'local';
+  const STATUS_TEXT = {
+    local: 'Saved on this device',
+    syncing: 'Loading…',
+    saving: 'Saving…',
+    saved: 'Saved',
+    offline: 'Offline: saved on this device',
+    error: 'Couldn’t save to the cloud: saved on this device',
+    full: 'Cloud storage is full',
+  };
+  function setStatus(s) {
+    status = s;
+    const el = document.getElementById('sync');
+    if (el) { el.textContent = STATUS_TEXT[s]; el.dataset.s = s; }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') cloud.refresh();
+  });
+
+  // ---------- Dialogs (the hosted viewer blocks alert/confirm) ----------
+
+  function ask(message, okLabel, danger) {
+    return new Promise((resolve) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'modal';
+      wrap.innerHTML = `<div class="dialog" role="dialog" aria-modal="true">
+        <p>${esc(message)}</p>
+        <div class="row" style="justify-content:flex-end">
+          <button data-a="no">Cancel</button>
+          <button data-a="yes" class="${danger ? 'danger-solid' : 'primary'}">${esc(okLabel || 'OK')}</button>
+        </div></div>`;
+      const done = (v) => { wrap.remove(); resolve(v); };
+      wrap.addEventListener('click', (e) => {
+        if (e.target === wrap) return done(false);
+        const a = e.target.dataset.a;
+        if (a) done(a === 'yes');
+      });
+      document.body.appendChild(wrap);
+      wrap.querySelector('[data-a=yes]').focus();
+    });
+  }
+
+  function toast(message) {
+    const t = document.createElement('div');
+    t.className = 'toast';
+    t.textContent = message;
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 3500);
+  }
+
+  // ---------- Files: PDF and backup ----------
+
+  let downloadsP = null;
+  const getDownloads = () => HOSTED ? (downloadsP = downloadsP || window.claude.use('downloads')) : Promise.resolve(null);
+
+  async function saveFile(filename, data, mime) {
+    if (HOSTED) {
+      const dl = await getDownloads();
+      if (!dl) { toast('Downloads aren’t available here.'); return false; }
+      try {
+        await dl.save({ filename, data });
+        return true;
+      } catch (e) {
+        if (e && e.code === 'declined') return false;
+        if (e && e.code === 'host_unavailable') toast('This app can’t save files. Open the page in a browser to download it.');
+        else toast('Couldn’t save the file' + (e && e.message ? ': ' + e.message : '.'));
+        return false;
+      }
+    }
+    const blob = data instanceof Blob ? data : new Blob([data], { type: mime });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    return true;
+  }
+
+  let pdfLib = null;
+  function loadPdfLib() {
+    if (window.jspdf) return Promise.resolve(window.jspdf.jsPDF);
+    const sources = [
+      'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js',
+      'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+    ];
+    const tryLoad = (i) => new Promise((resolve, reject) => {
+      if (i >= sources.length) return reject(new Error('the PDF library couldn’t be loaded. Check your connection.'));
+      const s = document.createElement('script');
+      s.src = sources[i];
+      s.onload = () => window.jspdf ? resolve(window.jspdf.jsPDF) : tryLoad(i + 1).then(resolve, reject);
+      s.onerror = () => { s.remove(); tryLoad(i + 1).then(resolve, reject); };
+      document.head.appendChild(s);
+    });
+    pdfLib = pdfLib || tryLoad(0).catch((e) => { pdfLib = null; throw e; });
+    return pdfLib;
+  }
+
+  // The PDF's built-in fonts only cover Western European characters.
+  const WINANSI = '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
+  const pdfText = (v) => String(v == null ? '' : v)
+    .replace(/[\u00a0\u202f\u2009]/g, ' ').replace(/\u2212/g, '-')
+    .replace(/[^\n\x20-\xff]/g, (c) => WINANSI.includes(c) ? c : '?');
+
+  // Draws the invoice with real text, so it looks the same from any device.
+  async function invoicePdf(inv) {
+    const JsPDF = await loadPdfLib();
+    const s = state.settings;
+    const c = clientById(inv.clientId);
+    const t = totals(inv);
+    const letter = ['USD', 'CAD'].includes((inv.currency || '').toUpperCase());
+    const pdf = new JsPDF({ unit: 'mm', format: letter ? 'letter' : 'a4' });
+    const W = pdf.internal.pageSize.getWidth();
+    const H = pdf.internal.pageSize.getHeight();
+    const M = 18;
+    const R = W - M;
+    const ink = [29, 35, 48], muted = [107, 114, 128], line = [227, 230, 235];
+    const m = (n) => pdfText(money(n, inv.currency));
+
+    const text = (str, x, y, o = {}) => {
+      pdf.setFont('helvetica', o.bold ? 'bold' : 'normal');
+      pdf.setFontSize(o.size || 10);
+      pdf.setTextColor(...(o.color || ink));
+      pdf.text(pdfText(str), x, y, { align: o.align || 'left' });
+    };
+    const lines = (str, width, size) => {
+      pdf.setFontSize(size || 10);
+      return str ? pdf.splitTextToSize(pdfText(str), width) : [];
+    };
+    const block = (arr, x, y, align) => { arr.forEach((l, k) => text(l, x, y + k * 4.6, { align })); return y + arr.length * 4.6; };
+
+    // Heading
+    text('INVOICE', M, 26, { bold: true, size: 22 });
+    text(inv.number, M, 33, { color: muted });
+    text('Issued: ' + fmtDate(inv.issueDate), R, 24, { align: 'right' });
+    text('Due: ' + fmtDate(inv.dueDate), R, 29.5, { align: 'right' });
+
+    // Parties
+    let y = 48;
+    const half = (W - 2 * M) / 2 - 6;
+    text('FROM', M, y, { size: 8, bold: true, color: muted });
+    text('BILL TO', R, y, { size: 8, bold: true, color: muted, align: 'right' });
+    y += 5.5;
+    const from = [s.address, s.email, s.phone, s.taxId ? 'Tax ID: ' + s.taxId : ''].filter(Boolean).join('\n');
+    const to = c ? [c.address, c.email].filter(Boolean).join('\n') : '';
+    text(s.name || '', M, y, { bold: true });
+    if (c) text(c.name, R, y, { bold: true, align: 'right' });
+    const yl = block(lines(from, half), M, y + 5);
+    const yr = block(lines(to, half), R, y + 5, 'right');
+    y = Math.max(yl, yr) + 10;
+
+    // Line items
+    const cQty = R - 62, cPrice = R - 30, descW = cQty - M - 18;
+    const header = () => {
+      text('DESCRIPTION', M, y, { size: 8, bold: true, color: muted });
+      text('QTY', cQty, y, { size: 8, bold: true, color: muted, align: 'right' });
+      text('PRICE', cPrice, y, { size: 8, bold: true, color: muted, align: 'right' });
+      text('AMOUNT', R, y, { size: 8, bold: true, color: muted, align: 'right' });
+      y += 3; pdf.setDrawColor(...line); pdf.line(M, y, R, y); y += 6;
+    };
+    header();
+    inv.items.forEach((it) => {
+      const d = lines(it.description || ' ', descW);
+      if (y + d.length * 4.6 > H - 24) { pdf.addPage(); y = 22; header(); }
+      block(d, M, y);
+      text(String(num(it.qty)), cQty, y, { align: 'right' });
+      text(m(num(it.price)), cPrice, y, { align: 'right' });
+      text(m(num(it.qty) * num(it.price)), R, y, { align: 'right' });
+      y += d.length * 4.6 + 1.5; pdf.line(M, y, R, y); y += 6;
+    });
+
+    // Totals
+    if (y > H - 50) { pdf.addPage(); y = 22; }
+    y += 2;
+    const tx = R - 70;
+    const row = (label, value, bold) => { text(label, tx, y, { bold }); text(value, R, y, { bold, align: 'right' }); y += 6; };
+    row('Subtotal', m(t.subtotal));
+    if (t.discount) row('Discount', '-' + m(t.discount));
+    row('Tax (' + num(inv.taxRate) + '%)', m(t.tax));
+    pdf.setDrawColor(...ink); pdf.setLineWidth(0.6); pdf.line(tx, y - 3, R, y - 3); pdf.setLineWidth(0.2);
+    y += 2.5;
+    text('Total due', tx, y, { bold: true, size: 12 }); text(m(t.total), R, y, { bold: true, size: 12, align: 'right' });
+
+    // Notes
+    if (inv.notes) {
+      y += 14;
+      const n = lines(inv.notes, W - 2 * M);
+      if (y + n.length * 4.6 > H - 15) { pdf.addPage(); y = 22; }
+      block(n, M, y);
+    }
+    return pdf.output('blob');
+  }
+
 
   // ---------- Helpers ----------
 
@@ -106,10 +429,16 @@
 
   // ---------- Router ----------
 
-  function go(hash) { location.hash = hash; }
+  // Standalone: routes live in the URL hash (#/invoice/abc). Hosted: the viewer only passes plain
+  // #names through, so routes are kept in memory instead.
+  let memPath = '#/invoices';
+  const currentPath = () => HOSTED ? memPath : (location.hash || '#/invoices');
+  function go(hash) {
+    if (HOSTED) { memPath = hash; route(); } else location.hash = hash;
+  }
 
   function route() {
-    const parts = location.hash.replace(/^#\/?/, '').split('/');
+    const parts = currentPath().replace(/^#\/?/, '').split('/');
     const view = parts[0] || 'invoices';
     document.querySelectorAll('.topbar nav button').forEach((b) => {
       b.classList.toggle('active', b.dataset.view === (view === 'invoice' ? 'invoices' : view));
@@ -127,7 +456,11 @@
 
   document.querySelectorAll('.topbar nav button').forEach((b) =>
     b.addEventListener('click', () => go('#/' + b.dataset.view)));
-  window.addEventListener('hashchange', route);
+  if (!HOSTED) window.addEventListener('hashchange', route);
+  app.addEventListener('click', (e) => {
+    const link = e.target.closest('[data-go]');
+    if (link) { e.preventDefault(); go(link.dataset.go); }
+  });
 
   // ---------- Invoice list ----------
 
@@ -163,7 +496,7 @@
           <button class="primary" id="new-invoice">+ New invoice</button>
         </div>
         ${list.length ? `
-        <table>
+        <table class="list inv-list">
           <thead><tr><th>Number</th><th>Client</th><th>Issued</th><th>Due</th><th>Status</th><th class="num">Total</th></tr></thead>
           <tbody>
             ${list.map((inv) => {
@@ -216,7 +549,7 @@
           </label>
           <label>Currency<input data-f="currency" maxlength="3" value="${esc(inv.currency)}"></label>
         </div>
-        ${state.clients.length ? '' : '<p class="muted">Tip: add clients on the <a href="#/clients">Clients</a> tab first.</p>'}
+        ${state.clients.length ? '' : '<p class="muted">Tip: add clients on the <a href="#" data-go="#/clients">Clients</a> tab first.</p>'}
       </div>
 
       <div class="card">
@@ -302,8 +635,8 @@
     };
     app.querySelector('#back').onclick = () => go('#/invoices');
     app.querySelector('#done').onclick = () => go('#/invoice/' + inv.id);
-    app.querySelector('#delete').onclick = () => {
-      if (!confirm(`Delete invoice ${inv.number}? This cannot be undone.`)) return;
+    app.querySelector('#delete').onclick = async () => {
+      if (!await ask(`Delete invoice ${inv.number}? This cannot be undone.`, 'Delete', true)) return;
       state.invoices = state.invoices.filter((x) => x.id !== inv.id);
       save(); go('#/invoices');
     };
@@ -327,7 +660,7 @@
           ${inv.status !== 'paid' ? `<button id="mark">${inv.status === 'draft' ? 'Mark as sent' : 'Mark as paid'}</button>` : ''}
           <button id="duplicate">Duplicate</button>
           <button id="edit">Edit</button>
-          <button class="primary" id="print">Print / Save PDF</button>
+          <button class="primary" id="print">${HOSTED ? 'Download PDF' : 'Print / Save PDF'}</button>
         </div>
       </div>
       <div class="invoice-doc">
@@ -379,11 +712,26 @@
 
     app.querySelector('#back').onclick = () => go('#/invoices');
     app.querySelector('#edit').onclick = () => go('#/invoice/' + inv.id + '/edit');
-    app.querySelector('#print').onclick = () => {
-      const prev = document.title;
-      document.title = inv.number; // used as the default PDF file name
-      window.print();
-      document.title = prev;
+    app.querySelector('#print').onclick = async (e) => {
+      const btn = e.currentTarget;
+      if (!HOSTED) {
+        const prev = document.title;
+        document.title = inv.number; // used as the default PDF file name
+        window.print();
+        document.title = prev;
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = 'Preparing PDF…';
+      try {
+        const blob = await invoicePdf(inv);
+        await saveFile(inv.number.replace(/[^\w.-]+/g, '_') + '.pdf', blob, 'application/pdf');
+      } catch (err) {
+        toast('Couldn’t create the PDF: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Download PDF';
+      }
     };
     app.querySelector('#duplicate').onclick = () => {
       const copy = newInvoice();
@@ -428,7 +776,7 @@
           <button class="primary" id="new-client">+ New client</button>
         </div>
         ${state.clients.length ? `
-        <table>
+        <table class="list client-list">
           <thead><tr><th>Name</th><th>Email</th><th class="num">Invoices</th><th class="num">Billed</th></tr></thead>
           <tbody>
             ${state.clients.map((c) => {
@@ -459,11 +807,11 @@
     };
     app.querySelector('#cancel').onclick = () => go('#/clients');
     const del = app.querySelector('#delete');
-    if (del) del.onclick = () => {
+    if (del) del.onclick = async () => {
       const count = state.invoices.filter((i) => i.clientId === editing.id).length;
       const msg = count ? `${editing.name} has ${count} invoice(s). Delete the client anyway? The invoices will be kept.`
         : `Delete ${editing.name}?`;
-      if (!confirm(msg)) return;
+      if (!await ask(msg, 'Delete', true)) return;
       state.clients = state.clients.filter((c) => c.id !== editing.id);
       save(); go('#/clients');
     };
@@ -502,7 +850,7 @@
       </form>
       <div class="card">
         <h3 style="margin-top:0">Your data</h3>
-        <p class="muted">Everything is stored in this browser only. Export a backup regularly, or to move to another device.</p>
+        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it.' : 'Everything is stored in this browser only.'} Export a backup now and then to keep your own copy.</p>
         <div class="row">
           <button id="export">Export backup (JSON)</button>
           <label class="btn" style="flex-direction:row;color:var(--text)">Import backup<input type="file" id="import" accept="application/json" hidden></label>
@@ -521,34 +869,33 @@
       app.querySelector('#saved').textContent = 'Saved.';
     };
 
-    app.querySelector('#export').onclick = () => {
-      const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `in-voice-in-backup-${today()}.json`;
-      a.click();
-      URL.revokeObjectURL(a.href);
-    };
+    app.querySelector('#export').onclick = () =>
+      saveFile(`in-voice-in-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
     app.querySelector('#import').onchange = async (e) => {
       const file = e.target.files[0];
       if (!file) return;
       try {
         const data = JSON.parse(await file.text());
         if (!data || !Array.isArray(data.invoices) || !Array.isArray(data.clients)) throw new Error('Not a backup file');
-        if (!confirm('Replace all current data with this backup?')) return;
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-        state = load();
+        if (!await ask('Replace all current data with this backup?', 'Replace', true)) return;
+        state = normalize(data);
+        save();
+        toast('Backup imported.');
         go('#/invoices');
       } catch (err) {
-        alert('Could not import: ' + err.message);
+        toast('Could not import: ' + err.message);
+      } finally {
+        e.target.value = '';
       }
     };
-    app.querySelector('#reset').onclick = () => {
-      if (!confirm('Erase all invoices, clients and settings from this browser?')) return;
+    app.querySelector('#reset').onclick = async () => {
+      const where = cloud.col ? 'everywhere (this device and the cloud)' : 'from this browser';
+      if (!await ask(`Erase all invoices, clients and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
       state = defaultState();
       save(); go('#/invoices');
     };
   }
 
   route();
+  cloud.connect();
 })();
