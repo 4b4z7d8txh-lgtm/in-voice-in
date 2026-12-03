@@ -7,6 +7,12 @@
   const STORAGE_KEY = 'in-voice-in:v1';
   const app = document.getElementById('app');
   const HOSTED = !!(window.claude && typeof window.claude.use === 'function');
+  const TOUCH = window.matchMedia && matchMedia('(pointer: coarse)').matches;
+
+  // Installed / GitHub Pages version: cache the app so it opens offline.
+  if (!HOSTED && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  }
 
   // ---------- State ----------
 
@@ -296,6 +302,18 @@
       }
     }
     const blob = data instanceof Blob ? data : new Blob([data], { type: mime });
+    // On phones, the share sheet is the natural way to save, email or message a file.
+    if (TOUCH && navigator.canShare) {
+      const file = new File([blob], filename, { type: mime });
+      if (navigator.canShare({ files: [file] })) {
+        try {
+          await navigator.share({ files: [file], title: filename });
+          return true;
+        } catch (e) {
+          if (e && e.name === 'AbortError') return false; // the user closed the share sheet
+        }
+      }
+    }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = filename;
@@ -747,7 +765,7 @@
           ${inv.status !== 'paid' ? `<button id="mark">${inv.status === 'draft' ? icon('send') + 'Mark as sent' : icon('check') + 'Mark as paid'}</button>` : ''}
           <button id="duplicate">${icon('copy')}Duplicate</button>
           <button id="edit">${icon('edit')}Edit</button>
-          <button class="primary" id="print">${icon('download')}<span>${HOSTED ? 'Download PDF' : 'Print / Save PDF'}</span></button>
+          <button class="primary" id="print">${icon('download')}<span>${!HOSTED && TOUCH && navigator.canShare ? 'Share PDF' : 'Download PDF'}</span></button>
         </div>
       </div>
       <div class="invoice-doc">
@@ -801,23 +819,24 @@
     app.querySelector('#edit').onclick = () => go('#/invoice/' + inv.id + '/edit');
     app.querySelector('#print').onclick = async (e) => {
       const btn = e.currentTarget;
-      if (!HOSTED) {
-        const prev = document.title;
-        document.title = inv.number; // used as the default PDF file name
-        window.print();
-        document.title = prev;
-        return;
-      }
+      const label = btn.querySelector('span').textContent;
       btn.disabled = true;
       btn.querySelector('span').textContent = 'Preparing PDF…';
       try {
         const blob = await invoicePdf(inv);
         await saveFile(inv.number.replace(/[^\w.-]+/g, '_') + '.pdf', blob, 'application/pdf');
       } catch (err) {
-        toast('Couldn’t create the PDF: ' + err.message);
+        if (HOSTED) toast('Couldn’t create the PDF: ' + err.message);
+        else {
+          // Offline before the PDF tool was ever loaded: fall back to the browser's print dialog.
+          const prev = document.title;
+          document.title = inv.number;
+          window.print();
+          document.title = prev;
+        }
       } finally {
         btn.disabled = false;
-        btn.querySelector('span').textContent = 'Download PDF';
+        btn.querySelector('span').textContent = label;
       }
     };
     app.querySelector('#duplicate').onclick = () => {
