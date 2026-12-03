@@ -2,9 +2,10 @@
  * Pages: network first, so updates show up straight away; cached copy when offline.
  * App files: served from cache and refreshed in the background.
  * Fonts and the PDF library (other sites): cached the first time they load. */
-const CACHE = 'in-voice-in-v2';
+const CACHE = 'in-voice-in-v3';
 const APP = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest',
-  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png', 'icons/icon.svg'];
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png',
+  'icons/favicon-32.png', 'icons/logo-64.png'];
 const PDF_LIB = 'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js';
 
 self.addEventListener('install', (e) => {

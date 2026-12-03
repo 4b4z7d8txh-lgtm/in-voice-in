@@ -85,7 +85,7 @@ main:focus { outline: none; }
 }
 .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .brand h1 { font-size: 18px; margin: 0; }
-.logo { width: 24px; height: 24px; fill: none; stroke: var(--primary); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.logo { width: 32px; height: 32px; border-radius: 8px; display: block; flex: none; }
 .sync { font-size: 13px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
 .sync::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
 .sync[data-s=saving]::before, .sync[data-s=syncing]::before { background: var(--warn); }
