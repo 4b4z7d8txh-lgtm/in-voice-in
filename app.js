@@ -185,35 +185,95 @@
     if (document.visibilityState === 'visible') cloud.refresh();
   });
 
+  // ---------- Icons (inline SVG, Lucide-style, 2px stroke) ----------
+
+  const ICON = {
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    back: '<path d="m15 18-6-6 6-6"/>',
+    x: '<path d="M18 6 6 18M6 6l12 12"/>',
+    trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+    copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+    download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+    send: '<path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/>',
+  };
+  const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">${ICON[name]}</svg>`;
+
   // ---------- Dialogs (the hosted viewer blocks alert/confirm) ----------
 
   function ask(message, okLabel, danger) {
     return new Promise((resolve) => {
+      const opener = document.activeElement;
       const wrap = document.createElement('div');
       wrap.className = 'modal';
-      wrap.innerHTML = `<div class="dialog" role="dialog" aria-modal="true">
-        <p>${esc(message)}</p>
+      wrap.innerHTML = `<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-msg">
+        <p id="dlg-msg">${esc(message)}</p>
         <div class="row" style="justify-content:flex-end">
           <button data-a="no">Cancel</button>
           <button data-a="yes" class="${danger ? 'danger-solid' : 'primary'}">${esc(okLabel || 'OK')}</button>
         </div></div>`;
-      const done = (v) => { wrap.remove(); resolve(v); };
+      const done = (v) => {
+        wrap.remove();
+        document.removeEventListener('keydown', onKey, true);
+        if (opener && opener.focus) opener.focus();
+        resolve(v);
+      };
+      const onKey = (e) => {
+        if (e.key === 'Escape') { e.preventDefault(); done(false); }
+        if (e.key === 'Tab') { // keep focus inside the dialog
+          const btns = [...wrap.querySelectorAll('button')];
+          const i = btns.indexOf(document.activeElement);
+          e.preventDefault();
+          btns[(i + (e.shiftKey ? btns.length - 1 : 1)) % btns.length].focus();
+        }
+      };
       wrap.addEventListener('click', (e) => {
         if (e.target === wrap) return done(false);
         const a = e.target.dataset.a;
         if (a) done(a === 'yes');
       });
+      document.addEventListener('keydown', onKey, true);
       document.body.appendChild(wrap);
-      wrap.querySelector('[data-a=yes]').focus();
+      wrap.querySelector(danger ? '[data-a=no]' : '[data-a=yes]').focus();
     });
   }
 
-  function toast(message) {
+  // Toasts live in an aria-live region so screen readers announce them.
+  function toast(message, action) {
+    const region = document.getElementById('toasts');
+    region.querySelectorAll('.toast').forEach((x) => x.remove());
     const t = document.createElement('div');
     t.className = 'toast';
-    t.textContent = message;
-    document.body.appendChild(t);
-    setTimeout(() => t.remove(), 3500);
+    const span = document.createElement('span');
+    span.textContent = message;
+    t.appendChild(span);
+    let timer;
+    if (action) {
+      const b = document.createElement('button');
+      b.textContent = action.label;
+      b.onclick = () => { clearTimeout(timer); t.remove(); action.onClick(); };
+      t.appendChild(b);
+    }
+    region.appendChild(t);
+    timer = setTimeout(() => t.remove(), action ? 7000 : 3500);
+  }
+
+  // Remove an item from a list and offer Undo instead of asking "Are you sure?".
+  function removeWithUndo(list, item, message, after) {
+    const idx = state[list].indexOf(item);
+    if (idx < 0) return;
+    state[list].splice(idx, 1);
+    save();
+    after();
+    toast(message, {
+      label: 'Undo',
+      onClick: () => {
+        state[list].splice(Math.min(idx, state[list].length), 0, item);
+        save();
+        route();
+      },
+    });
   }
 
   // ---------- Files: PDF and backup ----------
@@ -440,9 +500,12 @@
   function route() {
     const parts = currentPath().replace(/^#\/?/, '').split('/');
     const view = parts[0] || 'invoices';
-    document.querySelectorAll('.topbar nav button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.view === (view === 'invoice' ? 'invoices' : view));
+    document.querySelectorAll('.tabs button').forEach((b) => {
+      const on = b.dataset.view === (view === 'invoice' ? 'invoices' : view);
+      b.classList.toggle('active', on);
+      if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
     });
+    document.body.dataset.view = view === 'invoice' ? (parts[2] === 'edit' ? 'editor' : 'preview') : view;
     window.scrollTo(0, 0);
     if (view === 'invoice' && parts[1]) {
       const inv = invoiceById(parts[1]);
@@ -454,12 +517,19 @@
     return renderInvoices();
   }
 
-  document.querySelectorAll('.topbar nav button').forEach((b) =>
+  document.querySelectorAll('.tabs button').forEach((b) =>
     b.addEventListener('click', () => go('#/' + b.dataset.view)));
   if (!HOSTED) window.addEventListener('hashchange', route);
   app.addEventListener('click', (e) => {
     const link = e.target.closest('[data-go]');
-    if (link) { e.preventDefault(); go(link.dataset.go); }
+    if (link) {
+      e.preventDefault();
+      go(link.dataset.go === 'new' ? '#/invoice/' + newInvoice().id + '/edit' : link.dataset.go);
+    }
+  });
+  app.addEventListener('keydown', (e) => {
+    const row = e.target.closest('tr[data-id]');
+    if (row && e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); row.click(); }
   });
 
   // ---------- Invoice list ----------
@@ -483,7 +553,7 @@
     app.innerHTML = `
       <div class="stats">
         <div class="stat"><div class="label">Outstanding</div><div class="value">${money(sums.outstanding, cur)}</div></div>
-        <div class="stat"><div class="label">Overdue</div><div class="value">${money(sums.overdue, cur)}</div></div>
+        <div class="stat ${sums.overdue > 0 ? 'overdue' : ''}"><div class="label">Overdue</div><div class="value">${money(sums.overdue, cur)}</div></div>
         <div class="stat"><div class="label">Paid</div><div class="value">${money(sums.paid, cur)}</div></div>
         <div class="stat"><div class="label">Invoices</div><div class="value">${state.invoices.length}</div></div>
       </div>
@@ -493,7 +563,7 @@
             ${['all', 'draft', 'sent', 'overdue', 'paid'].map((f) =>
               `<option value="${f}" ${f === filter ? 'selected' : ''}>${f[0].toUpperCase() + f.slice(1)}</option>`).join('')}
           </select>
-          <button class="primary" id="new-invoice">+ New invoice</button>
+          <button class="primary" id="new-invoice">${icon('plus')}New invoice</button>
         </div>
         ${list.length ? `
         <table class="list inv-list">
@@ -502,7 +572,8 @@
             ${list.map((inv) => {
               const c = clientById(inv.clientId);
               const st = statusOf(inv);
-              return `<tr class="clickable" data-id="${esc(inv.id)}">
+              return `<tr class="clickable" data-id="${esc(inv.id)}" tabindex="0" role="link"
+                aria-label="${esc(inv.number)}, ${c ? esc(c.name) : 'no client'}, ${st}, ${esc(money(totals(inv).total, inv.currency))}">
                 <td><strong>${esc(inv.number)}</strong></td>
                 <td>${c ? esc(c.name) : '<span class="muted">No client</span>'}</td>
                 <td>${fmtDate(inv.issueDate)}</td>
@@ -512,7 +583,7 @@
               </tr>`;
             }).join('')}
           </tbody>
-        </table>` : `<div class="empty">${state.invoices.length ? 'No invoices match this filter.' : 'No invoices yet. Create your first one.'}</div>`}
+        </table>` : state.invoices.length ? '<div class="empty">No invoices match this filter.</div>' : onboarding()}
       </div>`;
 
     app.querySelector('#filter').onchange = (e) => { filter = e.target.value; renderInvoices(); };
@@ -520,16 +591,29 @@
     app.querySelectorAll('tr[data-id]').forEach((tr) => tr.onclick = () => go('#/invoice/' + tr.dataset.id));
   }
 
+  function onboarding() {
+    const steps = [
+      { done: !!state.settings.name, label: 'Add your business details', hint: 'Your name and address appear on every invoice.', go: '#/settings' },
+      { done: state.clients.length > 0, label: 'Add a client', hint: 'Who you’re billing.', go: '#/clients/new' },
+      { done: false, label: 'Create your first invoice', hint: 'Line items, tax and due date. You can download it as a PDF.', go: 'new' },
+    ];
+    return `<div class="onboard">
+      <h2>Get set up in three steps</h2>
+      <ol>${steps.map((st, i) => `<li class="${st.done ? 'done' : ''}">
+        <span class="step-n" aria-hidden="true">${st.done ? icon('check') : i + 1}</span>
+        <div><strong>${st.label}</strong><span class="muted">${st.hint}</span></div>
+        ${st.done ? '<span class="sr-only">Done</span>' : st.go ? `<button data-go="${st.go}">Start</button>` : ''}
+      </li>`).join('')}</ol>
+    </div>`;
+  }
+
   // ---------- Invoice editor ----------
 
   function renderEditor(inv) {
     app.innerHTML = `
       <div class="row between no-print" style="margin-bottom:16px">
-        <button class="link" id="back">← All invoices</button>
-        <div class="row">
-          <button class="danger" id="delete">Delete</button>
-          <button class="primary" id="done">Save &amp; preview</button>
-        </div>
+        <button class="link" id="back">${icon('back')}All invoices</button>
+        <button class="danger" id="delete">${icon('trash')}Delete</button>
       </div>
       <div class="card">
         <div class="grid">
@@ -547,7 +631,7 @@
               ${['draft', 'sent', 'paid'].map((s) => `<option ${s === inv.status ? 'selected' : ''}>${s}</option>`).join('')}
             </select>
           </label>
-          <label>Currency<input data-f="currency" maxlength="3" value="${esc(inv.currency)}"></label>
+          <label>Currency<input data-f="currency" maxlength="3" list="currencies" autocapitalize="characters" value="${esc(inv.currency)}"></label>
         </div>
         ${state.clients.length ? '' : '<p class="muted">Tip: add clients on the <a href="#" data-go="#/clients">Clients</a> tab first.</p>'}
       </div>
@@ -557,12 +641,12 @@
           <thead><tr><th style="width:55%">Description</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th><th></th></tr></thead>
           <tbody id="items"></tbody>
         </table>
-        <button class="link" id="add-item" style="margin-top:8px">+ Add line</button>
+        <button class="link" id="add-item" style="margin-top:8px">${icon('plus')}Add line</button>
 
         <div class="row" style="margin-top:20px; align-items:flex-start">
           <div class="grid" style="flex:1; max-width:360px">
-            <label>Discount (amount)<input type="number" step="0.01" min="0" data-f="discount" value="${esc(inv.discount)}"></label>
-            <label>Tax rate (%)<input type="number" step="0.01" min="0" data-f="taxRate" value="${esc(inv.taxRate)}"></label>
+            <label>Discount (amount)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="discount" value="${esc(inv.discount)}"></label>
+            <label>Tax rate (%)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="taxRate" value="${esc(inv.taxRate)}"></label>
           </div>
           <div class="totals" id="totals"></div>
         </div>
@@ -570,6 +654,10 @@
 
       <div class="card">
         <label>Notes / payment instructions<textarea data-f="notes">${esc(inv.notes)}</textarea></label>
+      </div>
+      <div class="editbar">
+        <div><span class="muted">Total</span> <strong id="bar-total"></strong> <span class="muted saved-note">Changes save automatically</span></div>
+        <button class="primary" id="done">Preview</button>
       </div>`;
 
     const itemsEl = app.querySelector('#items');
@@ -582,6 +670,7 @@
         ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
         <div><span>Tax (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>
         <div class="grand"><span>Total</span><span>${money(t.total, inv.currency)}</span></div>`;
+      app.querySelector('#bar-total').textContent = money(t.total, inv.currency);
       itemsEl.querySelectorAll('tr').forEach((tr, i) => {
         const it = inv.items[i];
         tr.querySelector('.amount').textContent = money(num(it.qty) * num(it.price), inv.currency);
@@ -591,11 +680,11 @@
     function drawItems() {
       itemsEl.innerHTML = inv.items.map((it, i) => `
         <tr data-i="${i}">
-          <td><input data-k="description" value="${esc(it.description)}" placeholder="Service or product"></td>
-          <td><input data-k="qty" type="number" step="any" min="0" value="${esc(it.qty)}" style="width:80px;text-align:right"></td>
-          <td><input data-k="price" type="number" step="0.01" min="0" value="${esc(it.price)}" style="width:110px;text-align:right"></td>
+          <td><input data-k="description" value="${esc(it.description)}" placeholder="Service or product" aria-label="Line ${i + 1} description"></td>
+          <td><input data-k="qty" type="number" inputmode="decimal" step="any" min="0" value="${esc(it.qty)}" class="n qty" aria-label="Line ${i + 1} quantity"></td>
+          <td><input data-k="price" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(it.price)}" class="n price" aria-label="Line ${i + 1} price"></td>
           <td class="num amount"></td>
-          <td><button class="link danger" data-remove="${i}" title="Remove line">✕</button></td>
+          <td><button class="icon-btn danger" data-remove="${i}" aria-label="Remove line ${i + 1}" title="Remove line">${icon('x')}</button></td>
         </tr>`).join('');
       drawTotals();
     }
@@ -609,8 +698,9 @@
       save(); drawTotals();
     });
     itemsEl.addEventListener('click', (e) => {
-      const i = e.target.dataset.remove;
-      if (i === undefined) return;
+      const btn = e.target.closest('[data-remove]');
+      if (!btn) return;
+      const i = btn.dataset.remove;
       inv.items.splice(+i, 1);
       if (!inv.items.length) inv.items.push({ description: '', qty: 1, price: 0 });
       save(); drawItems();
@@ -635,11 +725,8 @@
     };
     app.querySelector('#back').onclick = () => go('#/invoices');
     app.querySelector('#done').onclick = () => go('#/invoice/' + inv.id);
-    app.querySelector('#delete').onclick = async () => {
-      if (!await ask(`Delete invoice ${inv.number}? This cannot be undone.`, 'Delete', true)) return;
-      state.invoices = state.invoices.filter((x) => x.id !== inv.id);
-      save(); go('#/invoices');
-    };
+    app.querySelector('#delete').onclick = () =>
+      removeWithUndo('invoices', inv, `Invoice ${inv.number} deleted`, () => go('#/invoices'));
 
     drawItems();
   }
@@ -654,13 +741,13 @@
 
     app.innerHTML = `
       <div class="row between no-print" style="margin-bottom:16px">
-        <button class="link" id="back">← All invoices</button>
-        <div class="row">
+        <button class="link" id="back">${icon('back')}All invoices</button>
+        <div class="row actions">
           <span class="badge ${st}">${st}</span>
-          ${inv.status !== 'paid' ? `<button id="mark">${inv.status === 'draft' ? 'Mark as sent' : 'Mark as paid'}</button>` : ''}
-          <button id="duplicate">Duplicate</button>
-          <button id="edit">Edit</button>
-          <button class="primary" id="print">${HOSTED ? 'Download PDF' : 'Print / Save PDF'}</button>
+          ${inv.status !== 'paid' ? `<button id="mark">${inv.status === 'draft' ? icon('send') + 'Mark as sent' : icon('check') + 'Mark as paid'}</button>` : ''}
+          <button id="duplicate">${icon('copy')}Duplicate</button>
+          <button id="edit">${icon('edit')}Edit</button>
+          <button class="primary" id="print">${icon('download')}<span>${HOSTED ? 'Download PDF' : 'Print / Save PDF'}</span></button>
         </div>
       </div>
       <div class="invoice-doc">
@@ -722,7 +809,7 @@
         return;
       }
       btn.disabled = true;
-      btn.textContent = 'Preparing PDF…';
+      btn.querySelector('span').textContent = 'Preparing PDF…';
       try {
         const blob = await invoicePdf(inv);
         await saveFile(inv.number.replace(/[^\w.-]+/g, '_') + '.pdf', blob, 'application/pdf');
@@ -730,7 +817,7 @@
         toast('Couldn’t create the PDF: ' + err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = 'Download PDF';
+        btn.querySelector('span').textContent = 'Download PDF';
       }
     };
     app.querySelector('#duplicate').onclick = () => {
@@ -773,7 +860,7 @@
       <div class="card">
         <div class="row between" style="margin-bottom:12px">
           <strong>Clients</strong>
-          <button class="primary" id="new-client">+ New client</button>
+          <button class="primary" id="new-client">${icon('plus')}New client</button>
         </div>
         ${state.clients.length ? `
         <table class="list client-list">
@@ -783,12 +870,12 @@
               const invs = state.invoices.filter((i) => i.clientId === c.id);
               const billed = invs.filter((i) => i.currency === state.settings.currency)
                 .reduce((s, i) => s + totals(i).total, 0);
-              return `<tr class="clickable" data-id="${esc(c.id)}">
+              return `<tr class="clickable" data-id="${esc(c.id)}" tabindex="0" role="link" aria-label="${esc(c.name)}">
                 <td><strong>${esc(c.name)}</strong></td><td>${esc(c.email)}</td>
                 <td class="num">${invs.length}</td><td class="num">${money(billed)}</td></tr>`;
             }).join('')}
           </tbody>
-        </table>` : '<div class="empty">No clients yet.</div>'}
+        </table>` : '<div class="empty">No clients yet. Add the people and companies you bill.</div>'}
       </div>`;
 
     app.querySelector('#new-client').onclick = () => go('#/clients/new');
@@ -807,14 +894,8 @@
     };
     app.querySelector('#cancel').onclick = () => go('#/clients');
     const del = app.querySelector('#delete');
-    if (del) del.onclick = async () => {
-      const count = state.invoices.filter((i) => i.clientId === editing.id).length;
-      const msg = count ? `${editing.name} has ${count} invoice(s). Delete the client anyway? The invoices will be kept.`
-        : `Delete ${editing.name}?`;
-      if (!await ask(msg, 'Delete', true)) return;
-      state.clients = state.clients.filter((c) => c.id !== editing.id);
-      save(); go('#/clients');
-    };
+    if (del) del.onclick = () =>
+      removeWithUndo('clients', editing, `${editing.name} deleted`, () => go('#/clients'));
   }
 
   // ---------- Settings ----------
@@ -830,13 +911,13 @@
         <div class="grid">
           ${field('name', 'Business name')}
           ${field('email', 'Email', 'email')}
-          ${field('phone', 'Phone')}
+          ${field('phone', 'Phone', 'tel')}
           ${field('taxId', 'Tax / VAT ID')}
           <label style="grid-column:1/-1">Address<textarea name="address">${esc(s.address)}</textarea></label>
         </div>
         <h3>Invoice defaults</h3>
         <div class="grid">
-          ${field('currency', 'Currency (ISO code)', 'text', 'maxlength="3"')}
+          ${field('currency', 'Currency (ISO code)', 'text', 'maxlength="3" list="currencies" autocapitalize="characters"')}
           ${field('taxRate', 'Tax rate (%)', 'number', 'step="0.01" min="0"')}
           ${field('paymentTerms', 'Payment terms (days)', 'number', 'min="0"')}
           ${field('prefix', 'Number prefix')}

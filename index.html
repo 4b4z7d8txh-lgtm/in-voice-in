@@ -3,21 +3,46 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#ffffff">
+  <meta name="theme-color" content="#1E3A5F">
   <title>In-Voice-In</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lexend:wght@500;600;700&family=Source+Sans+3:wght@400;600;700&display=swap">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+  <a class="skip" href="#app">Skip to content</a>
   <header class="topbar no-print">
-    <div class="brand"><h1>In-Voice-In</h1><span id="sync" class="sync"></span></div>
-    <nav>
-      <button data-view="invoices" class="active">Invoices</button>
-      <button data-view="clients">Clients</button>
-      <button data-view="settings">Settings</button>
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h8M9 17h5"/></svg>
+      <h1>In-Voice-In</h1>
+      <span id="sync" class="sync" role="status"></span>
+    </div>
+    <nav class="tabs" aria-label="Main">
+      <button data-view="invoices" class="active">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 13h8M9 17h5"/></svg>
+        <span>Invoices</span>
+      </button>
+      <button data-view="clients">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M22 21a7 7 0 0 0-4-6.3"/></svg>
+        <span>Clients</span>
+      </button>
+      <button data-view="settings">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+        <span>Settings</span>
+      </button>
     </nav>
   </header>
 
-  <main id="app"></main>
+  <main id="app" tabindex="-1"></main>
+
+  <div id="toasts" class="toasts no-print" aria-live="polite"></div>
+
+  <datalist id="currencies">
+    <option value="USD"><option value="EUR"><option value="GBP"><option value="CAD"><option value="AUD">
+    <option value="NZD"><option value="CHF"><option value="JPY"><option value="SEK"><option value="NOK">
+    <option value="DKK"><option value="INR"><option value="SGD"><option value="ZAR"><option value="MXN"><option value="BRL">
+  </datalist>
 
   <script src="app.js"></script>
 </body>
