@@ -1,6 +1,6 @@
 # in-voice-in
 
-A small, self-contained invoicing app. It is plain HTML, CSS and JavaScript: there are no dependencies and no build step.
+Invoicing for locum GPs: log sessions on a calendar, price them by time-of-day rates, and invoice each practice monthly. A small, self-contained app. It is plain HTML, CSS and JavaScript: there are no dependencies and no build step.
 
 ## Use it
 
@@ -23,12 +23,13 @@ python3 -m http.server 8000   # then visit http://localhost:8000
 
 ## Features
 
-- **Invoices:** line items, discount, tax rate, currency, issue and due dates, and notes. The status goes draft → sent → paid, and an invoice shows as overdue automatically after its due date.
-- **Dashboard:** totals for outstanding, overdue and paid amounts, and a status filter.
-- **Clients:** name, email and address, with each client's invoice count and total billed.
-- **Settings:** your business details, default tax rate, payment terms, invoice number prefix and default notes.
-- **PDF:** generate a PDF of any invoice; on phones it opens the share sheet to save, email or message it.
-- **Duplicate** an invoice to bill the same work again.
+- **Calendar:** tap a day, then a session (Morning, Afternoon, Full day, Evening or Custom) to log it for a practice in one tap. Unpaid breaks, notes, and sessions past midnight are supported.
+- **Rates by time of day:** a standard hourly rate plus rate bands (for example weekday evenings, weekends and bank holidays). Each session is split across the bands automatically. Practices can have their own rates.
+- **Bank holidays:** England & Wales dates for 2025–2027 are pre-marked and ticked; untick per session if needed.
+- **Monthly invoices:** the month summary shows hours and amounts per practice, with one button to invoice that practice's sessions. Invoiced sessions are locked until the invoice is deleted.
+- **Invoices:** GMC number, period covered, bank details, one line per session and rate band, VAT only if you charge it. PDF download (share sheet on phones).
+- **GBP and UK formats** throughout; weeks start on Monday.
+- **Dashboard:** not yet invoiced, awaiting payment, overdue, paid.
 - **Backup:** export and import all data as JSON.
 
 ## Data

@@ -1,4 +1,5 @@
-/* In-Voice-In: a small invoicing app.
+/* In-Voice-In: invoicing for locum GPs.
+ * Log sessions on a calendar, price them by time-of-day rate bands, invoice practices monthly.
  * Data is cached in the browser (localStorage). When the page is hosted as a Claude artifact,
  * it is also synced to private per-user cloud storage, so it follows you between devices. */
 (function () {
@@ -14,27 +15,168 @@
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
   }
 
+  // ---------- Helpers ----------
+
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
+  const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+  const today = () => {
+    const d = new Date();
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  };
+  const addDays = (iso, days) => {
+    const d = new Date(iso + 'T00:00:00');
+    d.setDate(d.getDate() + days);
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  };
+  const LOCALE = 'en-GB';
+  const dateOf = (iso) => new Date(iso + 'T00:00:00');
+  const isoOf = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const fmtDate = (iso) => iso ? dateOf(iso).toLocaleDateString(LOCALE, { year: 'numeric', month: 'short', day: 'numeric' }) : '';
+  const fmtDay = (iso) => dateOf(iso).toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', month: 'short' });
+  const fmtDayLong = (iso) => dateOf(iso).toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'long' });
+  const fmtHours = (h) => (Math.round(h * 100) / 100).toLocaleString(LOCALE, { maximumFractionDigits: 2 }) + ' h';
+
+  function money(n, currency) {
+    try {
+      return new Intl.NumberFormat(LOCALE, { style: 'currency', currency: currency || state.settings.currency || 'GBP' }).format(n);
+    } catch (e) {
+      return (currency || '') + ' ' + n.toFixed(2);
+    }
+  }
+
+  function totals(inv) {
+    const subtotal = round2(inv.items.reduce((s, it) => s + num(it.qty) * num(it.price), 0));
+    const discount = round2(Math.min(num(inv.discount), subtotal));
+    const taxable = subtotal - discount;
+    const tax = round2(taxable * num(inv.taxRate) / 100);
+    return { subtotal, discount, tax, total: round2(taxable + tax) };
+  }
+
+  function statusOf(inv) {
+    if (inv.status === 'sent' && inv.dueDate && inv.dueDate < today()) return 'overdue';
+    return inv.status;
+  }
+
+  // Practice colours on the calendar (distinct, readable on white and dark).
+  const PALETTE = ['#2563EB', '#059669', '#D97706', '#7C3AED', '#DB2777', '#0891B2', '#65A30D', '#DC2626'];
+
+  // England & Wales bank holidays (pre-ticked on the calendar; untick for Scotland / NI differences).
+  const BANK_HOLIDAYS = new Set([
+    '2025-01-01', '2025-04-18', '2025-04-21', '2025-05-05', '2025-05-26', '2025-08-25', '2025-12-25', '2025-12-26',
+    '2026-01-01', '2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-25', '2026-12-28',
+    '2027-01-01', '2027-03-26', '2027-03-29', '2027-05-03', '2027-05-31', '2027-08-30', '2027-12-27', '2027-12-28',
+  ]);
+
+  // ---------- Rates: split a session across time bands ----------
+
+  const DAY_MIN = 1440;
+  const toMin = (hhmm) => { const [h, m] = String(hhmm || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
+  const hasVal = (v) => v !== undefined && v !== null && v !== '';
+
+  // A practice can override the standard rate and any band's rate.
+  function ratesFor(client) {
+    const s = state.settings;
+    const o = client && client.customRates ? client.rates || {} : {};
+    return {
+      standard: hasVal(o.standard) ? num(o.standard) : num(s.rate),
+      band: (b) => (o.bands && hasVal(o.bands[b.id]) ? num(o.bands[b.id]) : num(b.rate)),
+    };
+  }
+
+  function inBand(b, minuteOfDay, dow, holiday) {
+    const weekend = dow === 0 || dow === 6 || holiday;
+    if (b.days === 'weekdays' && weekend) return false;
+    if (b.days === 'weekends' && !weekend) return false;
+    const s = toMin(b.start), e = toMin(b.end);
+    if (s === e) return true; // all day
+    return s < e ? minuteOfDay >= s && minuteOfDay < e : minuteOfDay >= s || minuteOfDay < e;
+  }
+
+  // -> { parts: [{ name, rate, hours, amount }], hours, amount }
+  function priceShift(sh) {
+    const r = ratesFor(clientById(sh.clientId));
+    const start = toMin(sh.start);
+    let end = toMin(sh.end);
+    if (end <= start) end += DAY_MIN; // runs past midnight
+    const dow0 = dateOf(sh.date).getDay();
+    const buckets = new Map();
+    for (let t = start; t < end; t++) {
+      const dayOff = Math.floor(t / DAY_MIN);
+      const band = state.settings.bands.find((b) => inBand(b, t % DAY_MIN, (dow0 + dayOff) % 7, dayOff === 0 && !!sh.bankHoliday));
+      const key = band ? band.id : '_std';
+      if (!buckets.has(key)) buckets.set(key, { name: band ? band.name : 'Standard', rate: band ? r.band(band) : r.standard, mins: 0 });
+      buckets.get(key).mins++;
+    }
+    const brk = Math.min(Math.max(0, num(sh.breakMins)), end - start);
+    if (brk > 0) [...buckets.values()].sort((a, b) => b.mins - a.mins)[0].mins -= brk; // unpaid break off the largest part
+    const parts = [...buckets.values()].filter((p) => p.mins > 0).map((p) => {
+      const hours = round2(p.mins / 60);
+      return { name: p.name, rate: p.rate, hours, amount: round2(hours * p.rate) };
+    });
+    return {
+      parts,
+      hours: round2(parts.reduce((a, p) => a + p.hours, 0)),
+      amount: round2(parts.reduce((a, p) => a + p.amount, 0)),
+    };
+  }
+
   // ---------- State ----------
+
+  const SCHEMA = 2;
+  const defaultBands = () => ([
+    { id: 'evening', name: 'Evening', days: 'weekdays', start: '18:30', end: '08:00', rate: 110 },
+    { id: 'weekend', name: 'Weekend / bank holiday', days: 'weekends', start: '00:00', end: '00:00', rate: 120 },
+  ]);
+  const defaultSessions = () => ([
+    { name: 'Morning', start: '08:00', end: '13:00' },
+    { name: 'Afternoon', start: '14:00', end: '18:30' },
+    { name: 'Full day', start: '08:00', end: '18:30' },
+    { name: 'Evening', start: '18:30', end: '21:00' },
+  ]);
 
   const defaultState = () => ({
     settings: {
-      name: '', email: '', phone: '', address: '', taxId: '',
-      currency: 'USD', taxRate: 0, paymentTerms: 30,
+      schema: SCHEMA,
+      name: '', gmc: '', email: '', phone: '', address: '', taxId: '',
+      payment: '',
+      currency: 'GBP', taxRate: 0, paymentTerms: 30,
       prefix: 'INV-', nextNumber: 1,
-      notes: 'Thank you for your business.',
+      notes: 'Thank you.',
+      rate: 90,              // standard hourly rate: any time no band covers
+      bands: defaultBands(), // time-of-day / weekend rates, first match wins
+      sessions: defaultSessions(),
+      ratesChecked: false,
     },
-    clients: [],
+    clients: [],   // GP practices
     invoices: [],
+    shifts: [],    // { id, clientId, date, start, end, breakMins, bankHoliday, note, invoiceId }
   });
 
   function normalize(data) {
     const base = defaultState();
     data = data || {};
-    return {
+    const out = {
       settings: Object.assign(base.settings, data.settings),
       clients: Array.isArray(data.clients) ? data.clients : [],
       invoices: Array.isArray(data.invoices) ? data.invoices : [],
+      shifts: Array.isArray(data.shifts) ? data.shifts : [],
     };
+    const st = out.settings;
+    if (!Array.isArray(st.bands)) st.bands = defaultBands();
+    if (!Array.isArray(st.sessions)) st.sessions = defaultSessions();
+    // Older data was set up for USD: switch everything to GBP once.
+    if (!(data.settings && num(data.settings.schema) >= 2)) {
+      if (!st.currency || st.currency === 'USD') st.currency = 'GBP';
+      out.invoices.forEach((inv) => { if (!inv.currency || inv.currency === 'USD') inv.currency = 'GBP'; });
+      if (st.notes === 'Thank you for your business.') st.notes = 'Thank you.';
+      st.schema = SCHEMA;
+    }
+    out.clients.forEach((c, i) => { if (!c.color) c.color = PALETTE[i % PALETTE.length]; });
+    return out;
   }
 
   function loadLocal() {
@@ -47,6 +189,7 @@
   }
 
   let state = loadLocal();
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* keep migrated data */ }
 
   function save() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage unavailable */ }
@@ -69,20 +212,25 @@
       const m = new Map();
       m.set('profile', { settings: state.settings, clients: state.clients });
       state.invoices.forEach((inv) => m.set('inv_' + inv.id, inv));
+      const months = {};
+      state.shifts.forEach((sh) => { (months[sh.date.slice(0, 7)] = months[sh.date.slice(0, 7)] || []).push(sh); });
+      Object.keys(months).forEach((k) => m.set('shifts_' + k, { shifts: months[k] }));
       return m;
     },
 
     stateFromDocs(docs) {
       let profile = {};
       const invoices = [];
+      const shifts = [];
       docs.forEach((d) => {
         const body = d.data();
         if (d.id === 'profile') profile = body;
         else if (d.id.startsWith('inv_') && body && body.id) invoices.push(JSON.parse(JSON.stringify(body)));
+        else if (d.id.startsWith('shifts_') && body && Array.isArray(body.shifts)) shifts.push(...JSON.parse(JSON.stringify(body.shifts)));
       });
       // Newest first (by issue date, then number)
       invoices.sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || '') || (b.number || '').localeCompare(a.number || ''));
-      return normalize({ settings: profile.settings, clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices });
+      return normalize({ settings: JSON.parse(JSON.stringify(profile.settings || {})), clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices, shifts });
     },
 
     async connect() {
@@ -108,7 +256,7 @@
       if (snap.empty) {
         // Nothing in the cloud yet: upload whatever is on this device.
         this.ready = true;
-        if (initial && (state.invoices.length || state.clients.length || state.settings.name)) this.schedule(0);
+        if (initial && (state.invoices.length || state.clients.length || state.shifts.length || state.settings.name)) this.schedule(0);
         else setStatus('saved');
         return;
       }
@@ -381,6 +529,7 @@
     text(inv.number, M, 33, { color: muted });
     text('Issued: ' + fmtDate(inv.issueDate), R, 24, { align: 'right' });
     text('Due: ' + fmtDate(inv.dueDate), R, 29.5, { align: 'right' });
+    if (inv.period) text('Period: ' + fmtDate(inv.period.from) + (inv.period.to !== inv.period.from ? ' - ' + fmtDate(inv.period.to) : ''), R, 35, { align: 'right' });
 
     // Parties
     let y = 48;
@@ -388,8 +537,8 @@
     text('FROM', M, y, { size: 8, bold: true, color: muted });
     text('BILL TO', R, y, { size: 8, bold: true, color: muted, align: 'right' });
     y += 5.5;
-    const from = [s.address, s.email, s.phone, s.taxId ? 'Tax ID: ' + s.taxId : ''].filter(Boolean).join('\n');
-    const to = c ? [c.address, c.email].filter(Boolean).join('\n') : '';
+    const from = [s.gmc ? 'GMC no. ' + s.gmc : '', s.address, s.email, s.phone, s.taxId ? 'VAT no. ' + s.taxId : ''].filter(Boolean).join('\n');
+    const to = c ? [c.contact ? 'FAO ' + c.contact : '', c.address, c.email].filter(Boolean).join('\n') : '';
     text(s.name || '', M, y, { bold: true });
     if (c) text(c.name, R, y, { bold: true, align: 'right' });
     const yl = block(lines(from, half), M, y + 5);
@@ -400,8 +549,8 @@
     const cQty = R - 62, cPrice = R - 30, descW = cQty - M - 18;
     const header = () => {
       text('DESCRIPTION', M, y, { size: 8, bold: true, color: muted });
-      text('QTY', cQty, y, { size: 8, bold: true, color: muted, align: 'right' });
-      text('PRICE', cPrice, y, { size: 8, bold: true, color: muted, align: 'right' });
+      text(inv.items.every((it) => it.shiftId) ? 'HOURS' : 'QTY', cQty, y, { size: 8, bold: true, color: muted, align: 'right' });
+      text('RATE', cPrice, y, { size: 8, bold: true, color: muted, align: 'right' });
       text('AMOUNT', R, y, { size: 8, bold: true, color: muted, align: 'right' });
       y += 3; pdf.setDrawColor(...line); pdf.line(M, y, R, y); y += 6;
     };
@@ -423,62 +572,29 @@
     const row = (label, value, bold) => { text(label, tx, y, { bold }); text(value, R, y, { bold, align: 'right' }); y += 6; };
     row('Subtotal', m(t.subtotal));
     if (t.discount) row('Discount', '-' + m(t.discount));
-    row('Tax (' + num(inv.taxRate) + '%)', m(t.tax));
+    if (num(inv.taxRate)) row('VAT (' + num(inv.taxRate) + '%)', m(t.tax));
     pdf.setDrawColor(...ink); pdf.setLineWidth(0.6); pdf.line(tx, y - 3, R, y - 3); pdf.setLineWidth(0.2);
     y += 2.5;
     text('Total due', tx, y, { bold: true, size: 12 }); text(m(t.total), R, y, { bold: true, size: 12, align: 'right' });
 
-    // Notes
+    // Payment details and notes
+    y += 8;
+    if (s.payment) {
+      const pl = lines(s.payment, W - 2 * M);
+      if (y + 10 + pl.length * 4.6 > H - 15) { pdf.addPage(); y = 22; }
+      y += 6;
+      text('PAYMENT DETAILS', M, y, { size: 8, bold: true, color: muted });
+      y = block(pl, M, y + 5);
+    }
     if (inv.notes) {
-      y += 14;
       const n = lines(inv.notes, W - 2 * M);
+      y += 6;
       if (y + n.length * 4.6 > H - 15) { pdf.addPage(); y = 22; }
       block(n, M, y);
     }
     return pdf.output('blob');
   }
 
-
-  // ---------- Helpers ----------
-
-  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
-  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
-    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
-  const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
-
-  const today = () => {
-    const d = new Date();
-    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-  };
-  const addDays = (iso, days) => {
-    const d = new Date(iso + 'T00:00:00');
-    d.setDate(d.getDate() + days);
-    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-  };
-  const fmtDate = (iso) => iso ? new Date(iso + 'T00:00:00').toLocaleDateString(undefined,
-    { year: 'numeric', month: 'short', day: 'numeric' }) : '';
-
-  function money(n, currency) {
-    try {
-      return new Intl.NumberFormat(undefined, { style: 'currency', currency: currency || state.settings.currency }).format(n);
-    } catch (e) {
-      return (currency || '') + ' ' + n.toFixed(2);
-    }
-  }
-
-  function totals(inv) {
-    const subtotal = round2(inv.items.reduce((s, it) => s + num(it.qty) * num(it.price), 0));
-    const discount = round2(Math.min(num(inv.discount), subtotal));
-    const taxable = subtotal - discount;
-    const tax = round2(taxable * num(inv.taxRate) / 100);
-    return { subtotal, discount, tax, total: round2(taxable + tax) };
-  }
-
-  function statusOf(inv) {
-    if (inv.status === 'sent' && inv.dueDate && inv.dueDate < today()) return 'overdue';
-    return inv.status;
-  }
 
   const clientById = (id) => state.clients.find((c) => c.id === id);
   const invoiceById = (id) => state.invoices.find((i) => i.id === id);
@@ -505,19 +621,50 @@
     return inv;
   }
 
+  // ---------- Sessions ----------
+
+  const shiftInvoice = (sh) => (sh.invoiceId ? invoiceById(sh.invoiceId) : null);
+  const byTime = (a, b) => a.date.localeCompare(b.date) || a.start.localeCompare(b.start);
+  const unbilled = (sh) => !shiftInvoice(sh);
+
+  function shiftLabel(sh) {
+    return `${fmtDay(sh.date)}, ${sh.start}–${sh.end}`;
+  }
+
+  // One invoice for a practice from a set of sessions: a line per session and rate band.
+  function invoiceFromShifts(clientId, shifts) {
+    const list = shifts.slice().sort(byTime);
+    const inv = newInvoice();
+    inv.clientId = clientId;
+    inv.items = [];
+    list.forEach((sh) => {
+      const pr = priceShift(sh);
+      const extra = [sh.breakMins ? `${num(sh.breakMins)} min unpaid break` : '', sh.note || ''].filter(Boolean).join('; ');
+      pr.parts.forEach((part) => {
+        const band = pr.parts.length > 1 || part.name !== 'Standard' ? ` · ${part.name}` : '';
+        inv.items.push({ description: `${shiftLabel(sh)}${band}${extra ? ` (${extra})` : ''}`, qty: part.hours, price: part.rate, shiftId: sh.id });
+      });
+      sh.invoiceId = inv.id;
+    });
+    if (!inv.items.length) inv.items.push({ description: '', qty: 1, price: 0 });
+    if (list.length) inv.period = { from: list[0].date, to: list[list.length - 1].date };
+    save();
+    return inv;
+  }
+
   // ---------- Router ----------
 
   // Standalone: routes live in the URL hash (#/invoice/abc). Hosted: the viewer only passes plain
   // #names through, so routes are kept in memory instead.
-  let memPath = '#/invoices';
-  const currentPath = () => HOSTED ? memPath : (location.hash || '#/invoices');
+  let memPath = '#/calendar';
+  const currentPath = () => HOSTED ? memPath : (location.hash || '#/calendar');
   function go(hash) {
     if (HOSTED) { memPath = hash; route(); } else location.hash = hash;
   }
 
   function route() {
     const parts = currentPath().replace(/^#\/?/, '').split('/');
-    const view = parts[0] || 'invoices';
+    const view = parts[0] || 'calendar';
     document.querySelectorAll('.tabs button').forEach((b) => {
       const on = b.dataset.view === (view === 'invoice' ? 'invoices' : view);
       b.classList.toggle('active', on);
@@ -532,7 +679,8 @@
     }
     if (view === 'clients') return renderClients(parts[1]);
     if (view === 'settings') return renderSettings();
-    return renderInvoices();
+    if (view === 'invoices') return renderInvoices();
+    return renderCalendar();
   }
 
   document.querySelectorAll('.tabs button').forEach((b) =>
@@ -550,13 +698,229 @@
     if (row && e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); row.click(); }
   });
 
+  // ---------- Calendar ----------
+
+  let calMonth = today().slice(0, 7);  // 'YYYY-MM' shown
+  let selDay = today();                // selected date
+  let lastClientId = '';               // practice used last, preselected
+  let editShiftId = null;              // session open in the form ('' = new custom)
+
+  function monthDays(ym) {
+    const first = dateOf(ym + '-01');
+    const lead = (first.getDay() + 6) % 7;            // weeks start on Monday
+    const start = new Date(first); start.setDate(1 - lead);
+    const daysInMonth = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+    const cells = Math.ceil((lead + daysInMonth) / 7) * 7;
+    return Array.from({ length: cells }, (_, i) => { const d = new Date(start); d.setDate(start.getDate() + i); return isoOf(d); });
+  }
+  const shiftMonth = (ym, n) => { const d = dateOf(ym + '-01'); d.setMonth(d.getMonth() + n); return isoOf(d).slice(0, 7); };
+  const shortName = (c) => (c ? c.name.replace(/\b(the|surgery|medical|practice|centre|center|health|group)\b/gi, '').trim().split(/\s+/)[0] || c.name : '?');
+
+  function renderCalendar() {
+    const days = monthDays(calMonth);
+    const monthLabel = dateOf(calMonth + '-01').toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' });
+    const shiftsOn = (d) => state.shifts.filter((sh) => sh.date === d).sort(byTime);
+    const t = today();
+    const setupLeft = onboardingSteps().some((st) => !st.done);
+
+    app.innerHTML = `
+      ${setupLeft ? `<div class="card">${onboarding()}</div>` : ''}
+      <div class="cal-layout">
+        <section class="card cal" aria-label="Calendar">
+          <div class="cal-head">
+            <button class="icon-btn" id="prev" aria-label="Previous month">${icon('back')}</button>
+            <h2 id="cal-title">${esc(monthLabel)}</h2>
+            <button class="icon-btn flip" id="next" aria-label="Next month">${icon('back')}</button>
+            <button id="to-today" class="small">Today</button>
+          </div>
+          <div class="cal-dow" aria-hidden="true">${['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => `<span>${d}</span>`).join('')}</div>
+          <div class="cal-grid">
+            ${days.map((d) => {
+              const list = shiftsOn(d);
+              const hrs = list.reduce((a, sh) => a + priceShift(sh).hours, 0);
+              const dow = dateOf(d).getDay();
+              const cls = ['day', d.slice(0, 7) !== calMonth ? 'out' : '', d === t ? 'today' : '', d === selDay ? 'sel' : '',
+                dow === 0 || dow === 6 || BANK_HOLIDAYS.has(d) ? 'wknd' : ''].filter(Boolean).join(' ');
+              const label = `${fmtDayLong(d)}${BANK_HOLIDAYS.has(d) ? ', bank holiday' : ''}${list.length ? `, ${list.length} session${list.length > 1 ? 's' : ''}, ${fmtHours(hrs)}` : ''}`;
+              return `<button class="${cls}" data-date="${d}" aria-label="${esc(label)}" aria-pressed="${d === selDay}">
+                <span class="dnum">${Number(d.slice(8))}</span>
+                <span class="chips">${list.slice(0, 3).map((sh) => {
+                  const c = clientById(sh.clientId);
+                  return `<span class="chip ${shiftInvoice(sh) ? 'billed' : ''}" style="--c:${esc(c ? c.color : '#64748B')}">${esc(fmtHours(priceShift(sh).hours).replace(' h', 'h'))}<span class="nm"> ${esc(shortName(c))}</span></span>`;
+                }).join('')}${list.length > 3 ? `<span class="more">+${list.length - 3}</span>` : ''}</span>
+              </button>`;
+            }).join('')}
+          </div>
+          <p class="cal-key muted"><span class="key-dot"></span> Invoiced sessions are faded. Weekends and bank holidays are shaded.</p>
+        </section>
+        <section class="card daypanel" id="daypanel" aria-live="polite"></section>
+      </div>
+      <section class="card" id="month-sum"></section>`;
+
+    app.querySelector('#prev').onclick = () => { calMonth = shiftMonth(calMonth, -1); selDay = calMonth + '-01'; editShiftId = null; renderCalendar(); };
+    app.querySelector('#next').onclick = () => { calMonth = shiftMonth(calMonth, 1); selDay = calMonth + '-01'; editShiftId = null; renderCalendar(); };
+    app.querySelector('#to-today').onclick = () => { calMonth = t.slice(0, 7); selDay = t; editShiftId = null; renderCalendar(); };
+    app.querySelectorAll('.day').forEach((b) => b.onclick = () => {
+      selDay = b.dataset.date;
+      editShiftId = null;
+      if (selDay.slice(0, 7) !== calMonth) { calMonth = selDay.slice(0, 7); return renderCalendar(); }
+      app.querySelectorAll('.day.sel').forEach((x) => { x.classList.remove('sel'); x.setAttribute('aria-pressed', 'false'); });
+      b.classList.add('sel'); b.setAttribute('aria-pressed', 'true');
+      drawDayPanel();
+      if (TOUCH) app.querySelector('#daypanel').scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' });
+    });
+    drawDayPanel();
+    drawMonthSummary();
+  }
+
+  function drawDayPanel() {
+    const panel = app.querySelector('#daypanel');
+    const list = state.shifts.filter((sh) => sh.date === selDay).sort(byTime);
+    const holiday = BANK_HOLIDAYS.has(selDay);
+    if (!state.clients.some((c) => c.id === lastClientId)) lastClientId = state.clients[0] ? state.clients[0].id : '';
+    const editing = editShiftId ? state.shifts.find((x) => x.id === editShiftId) : null;
+    const locked = editing && shiftInvoice(editing);
+
+    panel.innerHTML = `
+      <h3 class="day-title">${esc(fmtDayLong(selDay))}${holiday ? ' <span class="badge">Bank holiday</span>' : ''}</h3>
+      ${list.length ? `<ul class="shift-list">${list.map((sh) => {
+        const c = clientById(sh.clientId), pr = priceShift(sh), inv = shiftInvoice(sh);
+        return `<li><button class="shift ${sh.id === editShiftId ? 'open' : ''}" data-shift="${esc(sh.id)}" style="--c:${esc(c ? c.color : '#64748B')}">
+          <span class="bar" aria-hidden="true"></span>
+          <span class="who"><strong>${c ? esc(c.name) : 'Practice deleted'}</strong>
+            <span class="muted">${esc(sh.start)}–${esc(sh.end)} · ${fmtHours(pr.hours)}${inv ? ` · on ${esc(inv.number)}` : ''}</span></span>
+          <span class="amt">${money(pr.amount)}</span>
+        </button></li>`;
+      }).join('')}</ul>` : '<p class="muted no-shifts">No sessions logged.</p>'}
+
+      ${state.clients.length ? `
+      <div class="add-session">
+        <h4>${editing ? (locked ? 'Session (invoiced)' : 'Edit session') : 'Add a session'}</h4>
+        <label>Practice
+          <select id="sh-client" ${locked ? 'disabled' : ''}>
+            ${state.clients.map((c) => `<option value="${esc(c.id)}" ${c.id === (editing ? editing.clientId : lastClientId) ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+          </select>
+        </label>
+        ${editing ? '' : `<div class="presets" role="group" aria-label="Quick add">
+          ${state.settings.sessions.map((ps, i) => `<button class="preset" data-preset="${i}">
+            <strong>${esc(ps.name)}</strong><span>${esc(ps.start)}–${esc(ps.end)}</span></button>`).join('')}
+          <button class="preset" data-preset="custom"><strong>Custom</strong><span>Set times</span></button>
+        </div>
+        <p class="muted hint">Tap a session to add it straight away.</p>`}
+        ${editShiftId !== null ? shiftForm(editing, locked, holiday) : ''}
+      </div>` : `<div class="empty"><p>Add the practices you work for to start logging sessions.</p><button class="primary" data-go="#/clients/new">${icon('plus')}Add a practice</button></div>`}`;
+
+    panel.querySelectorAll('[data-shift]').forEach((b) => b.onclick = () => { editShiftId = b.dataset.shift; drawDayPanel(); });
+    const sel = panel.querySelector('#sh-client');
+    if (sel) sel.onchange = () => { if (!editing) lastClientId = sel.value; if (editShiftId !== null) updatePreview(); };
+    panel.querySelectorAll('[data-preset]').forEach((b) => b.onclick = () => {
+      if (b.dataset.preset === 'custom') { editShiftId = ''; drawDayPanel(); panel.querySelector('#sh-start').focus(); return; }
+      const ps = state.settings.sessions[+b.dataset.preset];
+      addShift({ start: ps.start, end: ps.end, breakMins: 0, bankHoliday: holiday, note: '' }, ps.name);
+    });
+    if (editShiftId === null) return;
+
+    const f = panel.querySelector('#sh-form');
+    const read = () => ({
+      clientId: sel.value, start: f.elements.start.value, end: f.elements.end.value,
+      breakMins: num(f.elements.brk.value), bankHoliday: f.elements.bh.checked, note: f.elements.note.value.trim(),
+    });
+    function updatePreview() {
+      const out = panel.querySelector('#sh-preview');
+      if (!out || !f || !f.elements.start.value || !f.elements.end.value) return;
+      const pr = priceShift(Object.assign({ date: selDay }, read()));
+      out.innerHTML = `<strong>${fmtHours(pr.hours)} · ${money(pr.amount)}</strong>
+        <span class="muted">${pr.parts.map((p) => `${esc(p.name)} ${fmtHours(p.hours)} × ${money(p.rate)}`).join(' + ')}</span>`;
+    }
+    f.addEventListener('input', updatePreview);
+    updatePreview();
+    f.onsubmit = (e) => {
+      e.preventDefault();
+      const data = read();
+      if (!data.start || !data.end) return;
+      if (editing) { Object.assign(editing, data); save(); editShiftId = null; renderCalendar(); toast('Session updated'); }
+      else addShift(data, 'Session');
+    };
+    panel.querySelector('#sh-cancel').onclick = () => { editShiftId = null; drawDayPanel(); };
+    const del = panel.querySelector('#sh-delete');
+    if (del) del.onclick = () => removeWithUndo('shifts', editing, 'Session deleted', () => { editShiftId = null; renderCalendar(); });
+  }
+
+  function shiftForm(sh, locked, holiday) {
+    const v = sh || { start: '08:00', end: '13:00', breakMins: 0, bankHoliday: holiday, note: '' };
+    const inv = locked ? shiftInvoice(sh) : null;
+    const dis = locked ? 'disabled' : '';
+    return `<form id="sh-form" class="sh-form">
+      <div class="times">
+        <label>Start<input type="time" name="start" id="sh-start" value="${esc(v.start)}" required ${dis}></label>
+        <label>Finish<input type="time" name="end" value="${esc(v.end)}" required ${dis}></label>
+        <label>Unpaid break (min)<input type="number" inputmode="numeric" min="0" step="5" name="brk" value="${esc(v.breakMins || 0)}" ${dis}></label>
+      </div>
+      <label class="check"><input type="checkbox" name="bh" ${v.bankHoliday ? 'checked' : ''} ${dis}> Bank holiday rates</label>
+      <label>Note (optional)<input name="note" value="${esc(v.note)}" placeholder="e.g. Duty doctor, home visits" ${dis}></label>
+      <p class="preview" id="sh-preview" aria-live="polite"></p>
+      ${locked ? `<p class="muted">This session is on invoice ${esc(inv.number)}. Delete that invoice to change it.</p>
+        <div class="row"><button type="button" data-go="#/invoice/${esc(inv.id)}">Open ${esc(inv.number)}</button><button type="button" id="sh-cancel">Close</button></div>`
+      : `<div class="row">
+        <button class="primary" type="submit">${sh ? 'Save changes' : 'Add session'}</button>
+        <button type="button" id="sh-cancel">Cancel</button>
+        ${sh ? `<button type="button" class="danger" id="sh-delete" style="margin-left:auto">${icon('trash')}Delete</button>` : ''}
+      </div>`}
+    </form>`;
+  }
+
+  function addShift(data, label) {
+    const sh = Object.assign({ id: uid(), clientId: lastClientId, date: selDay, invoiceId: null }, data);
+    if (data.clientId) lastClientId = data.clientId;
+    state.shifts.push(sh);
+    save();
+    editShiftId = null;
+    renderCalendar();
+    const c = clientById(sh.clientId);
+    toast(`${label} added${c ? ' · ' + c.name : ''}`, {
+      label: 'Undo',
+      onClick: () => { state.shifts = state.shifts.filter((x) => x !== sh); save(); renderCalendar(); },
+    });
+  }
+
+  function drawMonthSummary() {
+    const el = app.querySelector('#month-sum');
+    const inMonth = state.shifts.filter((sh) => sh.date.slice(0, 7) === calMonth);
+    const monthName = dateOf(calMonth + '-01').toLocaleDateString(LOCALE, { month: 'long' });
+    if (!inMonth.length) { el.innerHTML = `<h3 class="sum-title">${esc(monthName)}</h3><p class="muted">No sessions this month yet.</p>`; return; }
+    const rows = state.clients.map((c) => {
+      const mine = inMonth.filter((sh) => sh.clientId === c.id);
+      const open = mine.filter(unbilled);
+      return { c, n: mine.length, hours: mine.reduce((a, sh) => a + priceShift(sh).hours, 0),
+        amount: mine.reduce((a, sh) => a + priceShift(sh).amount, 0), open, openAmt: open.reduce((a, sh) => a + priceShift(sh).amount, 0) };
+    }).filter((r) => r.n);
+    const tot = rows.reduce((a, r) => ({ n: a.n + r.n, hours: a.hours + r.hours, amount: a.amount + r.amount }), { n: 0, hours: 0, amount: 0 });
+    el.innerHTML = `
+      <h3 class="sum-title">${esc(monthName)}: ${fmtHours(tot.hours)} · ${money(tot.amount)}</h3>
+      <table class="list sum-list">
+        <thead><tr><th>Practice</th><th class="num">Sessions</th><th class="num">Hours</th><th class="num">Amount</th><th></th></tr></thead>
+        <tbody>${rows.map((r) => `<tr>
+          <td><span class="dot" style="--c:${esc(r.c.color)}" aria-hidden="true"></span><strong>${esc(r.c.name)}</strong></td>
+          <td class="num">${r.n}</td><td class="num">${fmtHours(r.hours)}</td><td class="num">${money(r.amount)}</td>
+          <td class="num">${r.open.length ? `<button class="primary small" data-bill="${esc(r.c.id)}">Invoice ${money(r.openAmt)}</button>` : '<span class="badge paid">Invoiced</span>'}</td>
+        </tr>`).join('')}</tbody>
+      </table>`;
+    el.querySelectorAll('[data-bill]').forEach((b) => b.onclick = () => {
+      const open = inMonth.filter((sh) => sh.clientId === b.dataset.bill && unbilled(sh));
+      const inv = invoiceFromShifts(b.dataset.bill, open);
+      toast(`Invoice ${inv.number} created from ${open.length} session${open.length > 1 ? 's' : ''}`);
+      go('#/invoice/' + inv.id);
+    });
+  }
+
   // ---------- Invoice list ----------
 
   let filter = 'all';
 
   function renderInvoices() {
     const cur = state.settings.currency;
-    const sums = { outstanding: 0, overdue: 0, paid: 0 };
+    const sums = { outstanding: 0, overdue: 0, paid: 0, unbilled: 0 };
+    state.shifts.filter(unbilled).forEach((sh) => { sums.unbilled += priceShift(sh).amount; });
     state.invoices.forEach((inv) => {
       if (inv.currency !== cur) return; // stats only in the default currency
       const t = totals(inv).total;
@@ -570,10 +934,10 @@
 
     app.innerHTML = `
       <div class="stats">
-        <div class="stat"><div class="label">Outstanding</div><div class="value">${money(sums.outstanding, cur)}</div></div>
+        <div class="stat"><div class="label">Not yet invoiced</div><div class="value">${money(sums.unbilled, cur)}</div></div>
+        <div class="stat"><div class="label">Awaiting payment</div><div class="value">${money(sums.outstanding, cur)}</div></div>
         <div class="stat ${sums.overdue > 0 ? 'overdue' : ''}"><div class="label">Overdue</div><div class="value">${money(sums.overdue, cur)}</div></div>
         <div class="stat"><div class="label">Paid</div><div class="value">${money(sums.paid, cur)}</div></div>
-        <div class="stat"><div class="label">Invoices</div><div class="value">${state.invoices.length}</div></div>
       </div>
       <div class="card">
         <div class="row between" style="margin-bottom:12px">
@@ -585,15 +949,15 @@
         </div>
         ${list.length ? `
         <table class="list inv-list">
-          <thead><tr><th>Number</th><th>Client</th><th>Issued</th><th>Due</th><th>Status</th><th class="num">Total</th></tr></thead>
+          <thead><tr><th>Number</th><th>Practice</th><th>Issued</th><th>Due</th><th>Status</th><th class="num">Total</th></tr></thead>
           <tbody>
             ${list.map((inv) => {
               const c = clientById(inv.clientId);
               const st = statusOf(inv);
               return `<tr class="clickable" data-id="${esc(inv.id)}" tabindex="0" role="link"
-                aria-label="${esc(inv.number)}, ${c ? esc(c.name) : 'no client'}, ${st}, ${esc(money(totals(inv).total, inv.currency))}">
+                aria-label="${esc(inv.number)}, ${c ? esc(c.name) : 'no practice'}, ${st}, ${esc(money(totals(inv).total, inv.currency))}">
                 <td><strong>${esc(inv.number)}</strong></td>
-                <td>${c ? esc(c.name) : '<span class="muted">No client</span>'}</td>
+                <td>${c ? esc(c.name) : '<span class="muted">No practice</span>'}</td>
                 <td>${fmtDate(inv.issueDate)}</td>
                 <td>${fmtDate(inv.dueDate)}</td>
                 <td><span class="badge ${st}">${st}</span></td>
@@ -601,7 +965,9 @@
               </tr>`;
             }).join('')}
           </tbody>
-        </table>` : state.invoices.length ? '<div class="empty">No invoices match this filter.</div>' : onboarding()}
+        </table>` : state.invoices.length ? '<div class="empty">No invoices match this filter.</div>'
+          : `<div class="empty"><p>No invoices yet. Log sessions on the calendar, then tap <strong>Invoice</strong> under the month summary.</p>
+             <button class="primary" data-go="#/calendar">Go to calendar</button></div>`}
       </div>`;
 
     app.querySelector('#filter').onchange = (e) => { filter = e.target.value; renderInvoices(); };
@@ -609,14 +975,20 @@
     app.querySelectorAll('tr[data-id]').forEach((tr) => tr.onclick = () => go('#/invoice/' + tr.dataset.id));
   }
 
-  function onboarding() {
-    const steps = [
-      { done: !!state.settings.name, label: 'Add your business details', hint: 'Your name and address appear on every invoice.', go: '#/settings' },
-      { done: state.clients.length > 0, label: 'Add a client', hint: 'Who you’re billing.', go: '#/clients/new' },
-      { done: false, label: 'Create your first invoice', hint: 'Line items, tax and due date. You can download it as a PDF.', go: 'new' },
+  function onboardingSteps() {
+    const s = state.settings;
+    return [
+      { done: !!(s.name && s.gmc), label: 'Your details', hint: 'Name, GMC number, address and bank details for payment.', go: '#/settings' },
+      { done: !!s.ratesChecked, label: 'Set your hourly rates', hint: 'Standard rate, plus evening and weekend rates.', go: '#/settings' },
+      { done: state.clients.length > 0, label: 'Add a practice', hint: 'The surgeries you do locum work for.', go: '#/clients/new' },
+      { done: state.shifts.length > 0, label: 'Log your first session', hint: 'Tap a day on the calendar, then Morning, Afternoon…', go: '' },
     ];
+  }
+
+  function onboarding() {
+    const steps = onboardingSteps();
     return `<div class="onboard">
-      <h2>Get set up in three steps</h2>
+      <h2>Get set up</h2>
       <ol>${steps.map((st, i) => `<li class="${st.done ? 'done' : ''}">
         <span class="step-n" aria-hidden="true">${st.done ? icon('check') : i + 1}</span>
         <div><strong>${st.label}</strong><span class="muted">${st.hint}</span></div>
@@ -636,9 +1008,9 @@
       <div class="card">
         <div class="grid">
           <label>Invoice number<input data-f="number" value="${esc(inv.number)}"></label>
-          <label>Client
+          <label>Practice
             <select data-f="clientId">
-              <option value="">— Select client —</option>
+              <option value="">Select a practice</option>
               ${state.clients.map((c) => `<option value="${esc(c.id)}" ${c.id === inv.clientId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
             </select>
           </label>
@@ -649,14 +1021,13 @@
               ${['draft', 'sent', 'paid'].map((s) => `<option ${s === inv.status ? 'selected' : ''}>${s}</option>`).join('')}
             </select>
           </label>
-          <label>Currency<input data-f="currency" maxlength="3" list="currencies" autocapitalize="characters" value="${esc(inv.currency)}"></label>
         </div>
-        ${state.clients.length ? '' : '<p class="muted">Tip: add clients on the <a href="#" data-go="#/clients">Clients</a> tab first.</p>'}
+        ${state.clients.length ? '' : '<p class="muted">Tip: add practices on the <a href="#" data-go="#/clients">Practices</a> tab first.</p>'}
       </div>
 
       <div class="card">
         <table class="items">
-          <thead><tr><th style="width:55%">Description</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th><th></th></tr></thead>
+          <thead><tr><th style="width:55%">Description</th><th class="num">Hours / qty</th><th class="num">Rate</th><th class="num">Amount</th><th></th></tr></thead>
           <tbody id="items"></tbody>
         </table>
         <button class="link" id="add-item" style="margin-top:8px">${icon('plus')}Add line</button>
@@ -664,7 +1035,7 @@
         <div class="row" style="margin-top:20px; align-items:flex-start">
           <div class="grid" style="flex:1; max-width:360px">
             <label>Discount (amount)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="discount" value="${esc(inv.discount)}"></label>
-            <label>Tax rate (%)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="taxRate" value="${esc(inv.taxRate)}"></label>
+            <label>VAT rate (%)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="taxRate" value="${esc(inv.taxRate)}"></label>
           </div>
           <div class="totals" id="totals"></div>
         </div>
@@ -686,7 +1057,7 @@
       totalsEl.innerHTML = `
         <div><span>Subtotal</span><span>${money(t.subtotal, inv.currency)}</span></div>
         ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
-        <div><span>Tax (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>
+        ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
         <div class="grand"><span>Total</span><span>${money(t.total, inv.currency)}</span></div>`;
       app.querySelector('#bar-total').textContent = money(t.total, inv.currency);
       itemsEl.querySelectorAll('tr').forEach((tr, i) => {
@@ -698,7 +1069,7 @@
     function drawItems() {
       itemsEl.innerHTML = inv.items.map((it, i) => `
         <tr data-i="${i}">
-          <td><input data-k="description" value="${esc(it.description)}" placeholder="Service or product" aria-label="Line ${i + 1} description"></td>
+          <td><input data-k="description" value="${esc(it.description)}" placeholder="Session, mileage…" aria-label="Line ${i + 1} description"></td>
           <td><input data-k="qty" type="number" inputmode="decimal" step="any" min="0" value="${esc(it.qty)}" class="n qty" aria-label="Line ${i + 1} quantity"></td>
           <td><input data-k="price" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(it.price)}" class="n price" aria-label="Line ${i + 1} price"></td>
           <td class="num amount"></td>
@@ -777,26 +1148,29 @@
           <div style="text-align:right">
             <div><span class="muted">Issued:</span> ${fmtDate(inv.issueDate)}</div>
             <div><span class="muted">Due:</span> ${fmtDate(inv.dueDate)}</div>
+            ${inv.period ? `<div><span class="muted">Period:</span> ${fmtDate(inv.period.from)}${inv.period.to !== inv.period.from ? ' – ' + fmtDate(inv.period.to) : ''}</div>` : ''}
           </div>
         </div>
         <div class="parties">
           <div>
             <h4>From</h4>
-            <strong>${esc(s.name) || '<span class="muted no-print">Set your business details in Settings</span>'}</strong>
+            <strong>${esc(s.name) || '<span class="muted no-print">Add your details in Settings</span>'}</strong>
+            ${s.gmc ? `<div>GMC no. ${esc(s.gmc)}</div>` : ''}
             <div class="pre">${esc(s.address)}</div>
             ${s.email ? `<div>${esc(s.email)}</div>` : ''}
             ${s.phone ? `<div>${esc(s.phone)}</div>` : ''}
-            ${s.taxId ? `<div class="muted">Tax ID: ${esc(s.taxId)}</div>` : ''}
+            ${s.taxId ? `<div class="muted">VAT no. ${esc(s.taxId)}</div>` : ''}
           </div>
           <div style="text-align:right">
             <h4>Bill to</h4>
             ${c ? `<strong>${esc(c.name)}</strong>
+              ${c.contact ? `<div>FAO ${esc(c.contact)}</div>` : ''}
               <div class="pre">${esc(c.address)}</div>
               ${c.email ? `<div>${esc(c.email)}</div>` : ''}` : '<span class="muted">—</span>'}
           </div>
         </div>
         <table>
-          <thead><tr><th>Description</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th></tr></thead>
+          <thead><tr><th>Description</th><th class="num">${inv.items.every((it) => it.shiftId) ? 'Hours' : 'Qty'}</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
           <tbody>
             ${inv.items.map((it) => `<tr>
               <td>${esc(it.description)}</td>
@@ -809,9 +1183,10 @@
         <div class="totals" style="margin-top:16px">
           <div><span>Subtotal</span><span>${money(t.subtotal, inv.currency)}</span></div>
           ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
-          <div><span>Tax (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>
+          ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
           <div class="grand"><span>Total due</span><span>${money(t.total, inv.currency)}</span></div>
         </div>
+        ${s.payment ? `<div class="notes"><h4>Payment details</h4><div class="pre">${esc(s.payment)}</div></div>` : ''}
         ${inv.notes ? `<div class="notes pre">${esc(inv.notes)}</div>` : ''}
       </div>`;
 
@@ -844,7 +1219,7 @@
       Object.assign(copy, {
         clientId: inv.clientId, currency: inv.currency, taxRate: inv.taxRate,
         discount: inv.discount, notes: inv.notes,
-        items: inv.items.map((it) => Object.assign({}, it)),
+        items: inv.items.map((it) => { const x = Object.assign({}, it); delete x.shiftId; return x; }),
       });
       save(); go('#/invoice/' + copy.id + '/edit');
     };
@@ -856,45 +1231,60 @@
     };
   }
 
-  // ---------- Clients ----------
+  // ---------- Practices ----------
 
   function renderClients(editId) {
-    const editing = editId === 'new' ? { id: '', name: '', email: '', address: '' } : clientById(editId);
+    const blank = { id: '', name: '', contact: '', email: '', phone: '', address: '', customRates: false, rates: { standard: '', bands: {} } };
+    const editing = editId === 'new' ? blank : clientById(editId);
+    const st = state.settings;
 
     app.innerHTML = `
       ${editing ? `
       <div class="card">
-        <h3 style="margin-top:0">${editing.id ? 'Edit client' : 'New client'}</h3>
+        <h3 style="margin-top:0">${editing.id ? 'Edit practice' : 'New practice'}</h3>
         <form id="client-form" class="grid">
-          <label>Name<input name="name" required value="${esc(editing.name)}"></label>
-          <label>Email<input name="email" type="email" value="${esc(editing.email)}"></label>
+          <label>Practice name<input name="name" required value="${esc(editing.name)}" placeholder="e.g. Riverside Surgery"></label>
+          <label>Contact (practice manager)<input name="contact" value="${esc(editing.contact)}" autocomplete="off"></label>
+          <label>Email for invoices<input name="email" type="email" value="${esc(editing.email)}"></label>
+          <label>Phone<input name="phone" type="tel" value="${esc(editing.phone)}"></label>
           <label style="grid-column:1/-1">Address<textarea name="address">${esc(editing.address)}</textarea></label>
+          <fieldset class="rates-box" style="grid-column:1/-1">
+            <legend>Rates</legend>
+            <label class="check"><input type="checkbox" name="customRates" ${editing.customRates ? 'checked' : ''}> This practice pays different rates</label>
+            <div class="rate-grid" ${editing.customRates ? '' : 'hidden'}>
+              <label>Standard (£/hour)<input name="r_standard" type="number" inputmode="decimal" step="0.01" min="0"
+                value="${esc(editing.rates && hasVal(editing.rates.standard) ? editing.rates.standard : '')}" placeholder="${esc(st.rate)}"></label>
+              ${st.bands.map((b) => `<label>${esc(b.name)} (£/hour)<input name="r_${esc(b.id)}" type="number" inputmode="decimal" step="0.01" min="0"
+                value="${esc(editing.rates && editing.rates.bands && hasVal(editing.rates.bands[b.id]) ? editing.rates.bands[b.id] : '')}" placeholder="${esc(b.rate)}"></label>`).join('')}
+              <p class="muted" style="grid-column:1/-1;margin:0">Leave a box empty to use your usual rate (shown faintly).</p>
+            </div>
+          </fieldset>
           <div class="row" style="grid-column:1/-1">
-            <button class="primary" type="submit">Save client</button>
+            <button class="primary" type="submit">Save practice</button>
             <button type="button" id="cancel">Cancel</button>
-            ${editing.id ? '<button type="button" class="danger" id="delete" style="margin-left:auto">Delete</button>' : ''}
+            ${editing.id ? `<button type="button" class="danger" id="delete" style="margin-left:auto">${icon('trash')}Delete</button>` : ''}
           </div>
         </form>
       </div>` : ''}
       <div class="card">
         <div class="row between" style="margin-bottom:12px">
-          <strong>Clients</strong>
-          <button class="primary" id="new-client">${icon('plus')}New client</button>
+          <strong>Practices</strong>
+          <button class="primary" id="new-client">${icon('plus')}New practice</button>
         </div>
         ${state.clients.length ? `
         <table class="list client-list">
-          <thead><tr><th>Name</th><th>Email</th><th class="num">Invoices</th><th class="num">Billed</th></tr></thead>
+          <thead><tr><th>Practice</th><th>Contact</th><th class="num">Not invoiced</th><th class="num">Invoiced</th></tr></thead>
           <tbody>
             ${state.clients.map((c) => {
-              const invs = state.invoices.filter((i) => i.clientId === c.id);
-              const billed = invs.filter((i) => i.currency === state.settings.currency)
-                .reduce((s, i) => s + totals(i).total, 0);
+              const open = state.shifts.filter((sh) => sh.clientId === c.id && unbilled(sh)).reduce((a, sh) => a + priceShift(sh).amount, 0);
+              const billed = state.invoices.filter((i) => i.clientId === c.id).reduce((a, i) => a + totals(i).total, 0);
               return `<tr class="clickable" data-id="${esc(c.id)}" tabindex="0" role="link" aria-label="${esc(c.name)}">
-                <td><strong>${esc(c.name)}</strong></td><td>${esc(c.email)}</td>
-                <td class="num">${invs.length}</td><td class="num">${money(billed)}</td></tr>`;
+                <td><span class="dot" style="--c:${esc(c.color)}" aria-hidden="true"></span><strong>${esc(c.name)}</strong>${c.customRates ? ' <span class="badge">Own rates</span>' : ''}</td>
+                <td>${esc(c.contact || c.email)}</td>
+                <td class="num">${money(open)}</td><td class="num">${money(billed)}</td></tr>`;
             }).join('')}
           </tbody>
-        </table>` : '<div class="empty">No clients yet. Add the people and companies you bill.</div>'}
+        </table>` : '<div class="empty">No practices yet. Add the surgeries you do locum work for.</div>'}
       </div>`;
 
     app.querySelector('#new-client').onclick = () => go('#/clients/new');
@@ -903,11 +1293,25 @@
     if (!editing) return;
     const form = app.querySelector('#client-form');
     form.elements['name'].focus();
+    form.elements.customRates.onchange = (e) => { form.querySelector('.rate-grid').hidden = !e.target.checked; };
     form.onsubmit = (e) => {
       e.preventDefault();
-      const data = { name: form.elements['name'].value.trim(), email: form.email.value.trim(), address: form.address.value.trim() };
+      const el = form.elements;
+      const bands = {};
+      st.bands.forEach((b) => { const v = el['r_' + b.id].value; if (hasVal(v)) bands[b.id] = num(v); });
+      const data = {
+        name: el['name'].value.trim(), contact: el.contact.value.trim(), email: el.email.value.trim(),
+        phone: el.phone.value.trim(), address: el.address.value.trim(), customRates: el.customRates.checked,
+        rates: { standard: hasVal(el.r_standard.value) ? num(el.r_standard.value) : '', bands },
+      };
       if (editing.id) Object.assign(editing, data);
-      else state.clients.push(Object.assign({ id: uid() }, data));
+      else {
+        const used = new Set(state.clients.map((c) => c.color));
+        const color = PALETTE.find((x) => !used.has(x)) || PALETTE[state.clients.length % PALETTE.length];
+        const c = Object.assign({ id: uid(), color }, data);
+        state.clients.push(c);
+        lastClientId = c.id;
+      }
       state.clients.sort((a, b) => a.name.localeCompare(b.name));
       save(); go('#/clients');
     };
@@ -923,54 +1327,111 @@
     const s = state.settings;
     const field = (k, label, type = 'text', extra = '') =>
       `<label>${label}<input name="${k}" type="${type}" value="${esc(s[k])}" ${extra}></label>`;
+    const DAYS = { weekdays: 'Weekdays', weekends: 'Weekends & bank holidays', all: 'Every day' };
 
     app.innerHTML = `
-      <form class="card" id="settings-form">
-        <h3 style="margin-top:0">Your business</h3>
-        <div class="grid">
-          ${field('name', 'Business name')}
-          ${field('email', 'Email', 'email')}
-          ${field('phone', 'Phone', 'tel')}
-          ${field('taxId', 'Tax / VAT ID')}
-          <label style="grid-column:1/-1">Address<textarea name="address">${esc(s.address)}</textarea></label>
-        </div>
-        <h3>Invoice defaults</h3>
-        <div class="grid">
-          ${field('currency', 'Currency (ISO code)', 'text', 'maxlength="3" list="currencies" autocapitalize="characters"')}
-          ${field('taxRate', 'Tax rate (%)', 'number', 'step="0.01" min="0"')}
-          ${field('paymentTerms', 'Payment terms (days)', 'number', 'min="0"')}
-          ${field('prefix', 'Number prefix')}
-          ${field('nextNumber', 'Next invoice number', 'number', 'min="1"')}
-          <label style="grid-column:1/-1">Default notes<textarea name="notes">${esc(s.notes)}</textarea></label>
-        </div>
-        <div class="row" style="margin-top:16px">
+      <form id="settings-form">
+        <section class="card">
+          <h3 style="margin-top:0">Your details</h3>
+          <div class="grid">
+            ${field('name', 'Full name', 'text', 'autocomplete="name" placeholder="Dr Jane Smith"')}
+            ${field('gmc', 'GMC number', 'text', 'inputmode="numeric" autocomplete="off"')}
+            ${field('email', 'Email', 'email', 'autocomplete="email"')}
+            ${field('phone', 'Phone', 'tel', 'autocomplete="tel"')}
+            <label style="grid-column:1/-1">Address<textarea name="address" autocomplete="street-address">${esc(s.address)}</textarea></label>
+            <label style="grid-column:1/-1">Payment details (shown on invoices)
+              <textarea name="payment" placeholder="Bank: …&#10;Account name: …&#10;Sort code: 00-00-00&#10;Account number: 00000000">${esc(s.payment)}</textarea></label>
+          </div>
+        </section>
+
+        <section class="card" id="rates">
+          <h3 style="margin-top:0">Hourly rates</h3>
+          <p class="muted">Each session is split by time: any part inside a band below is paid at that band’s rate, the rest at your standard rate. The first matching band wins. Practices can have their own rates.</p>
+          <div class="grid">
+            ${field('rate', 'Standard rate (£/hour)', 'number', 'inputmode="decimal" step="0.01" min="0"')}
+          </div>
+          <div class="rows" id="bands">
+            ${s.bands.map((b) => bandRow(b, DAYS)).join('')}
+          </div>
+          <button type="button" class="link" id="add-band">${icon('plus')}Add a rate band</button>
+        </section>
+
+        <section class="card">
+          <h3 style="margin-top:0">Quick-add sessions</h3>
+          <p class="muted">The buttons on the calendar for adding a session in one tap.</p>
+          <div class="rows" id="sessions">
+            ${s.sessions.map((ps) => sessionRow(ps)).join('')}
+          </div>
+          <button type="button" class="link" id="add-session">${icon('plus')}Add a session type</button>
+        </section>
+
+        <section class="card">
+          <h3 style="margin-top:0">Invoices</h3>
+          <div class="grid">
+            ${field('paymentTerms', 'Payment terms (days)', 'number', 'inputmode="numeric" min="0"')}
+            ${field('prefix', 'Invoice number prefix')}
+            ${field('nextNumber', 'Next invoice number', 'number', 'inputmode="numeric" min="1"')}
+            ${field('taxId', 'VAT number (only if registered)')}
+            ${field('taxRate', 'VAT rate (%), 0 if not charged', 'number', 'inputmode="decimal" step="0.01" min="0"')}
+            ${field('currency', 'Currency', 'text', 'maxlength="3" list="currencies" autocapitalize="characters"')}
+            <label style="grid-column:1/-1">Note at the bottom of invoices<textarea name="notes">${esc(s.notes)}</textarea></label>
+          </div>
+        </section>
+
+        <div class="savebar">
           <button class="primary" type="submit">Save settings</button>
-          <span class="muted" id="saved"></span>
+          <span class="muted" id="saved" role="status"></span>
         </div>
       </form>
       <div class="card">
         <h3 style="margin-top:0">Your data</h3>
-        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it.' : 'Everything is stored in this browser only.'} Export a backup now and then to keep your own copy.</p>
+        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it.' : 'Everything is stored on this device only.'} Export a backup now and then to keep your own copy.</p>
         <div class="row">
-          <button id="export">Export backup (JSON)</button>
+          <button id="export">Export backup</button>
           <label class="btn" style="flex-direction:row;color:var(--text)">Import backup<input type="file" id="import" accept="application/json" hidden></label>
           <button class="danger" id="reset" style="margin-left:auto">Erase all data</button>
         </div>
       </div>`;
 
     const form = app.querySelector('#settings-form');
+    const bandsEl = app.querySelector('#bands');
+    const sessEl = app.querySelector('#sessions');
+    app.querySelector('#add-band').onclick = () => {
+      bandsEl.insertAdjacentHTML('beforeend', bandRow({ id: uid(), name: '', days: 'weekdays', start: '18:30', end: '22:00', rate: s.rate }, DAYS));
+      bandsEl.lastElementChild.querySelector('input').focus();
+    };
+    app.querySelector('#add-session').onclick = () => {
+      sessEl.insertAdjacentHTML('beforeend', sessionRow({ name: '', start: '09:00', end: '17:00' }));
+      sessEl.lastElementChild.querySelector('input').focus();
+    };
+    form.addEventListener('click', (e) => {
+      const rm = e.target.closest('[data-rm]');
+      if (rm) rm.closest('.rowline').remove();
+    });
     form.onsubmit = (e) => {
       e.preventDefault();
-      const fd = new FormData(form);
-      for (const [k, v] of fd.entries()) s[k] = ['taxRate', 'paymentTerms', 'nextNumber'].includes(k) ? num(v) : v.trim();
-      s.currency = (s.currency || 'USD').toUpperCase();
-      s.nextNumber = Math.max(1, Math.floor(s.nextNumber));
+      const el = form.elements;
+      ['name', 'gmc', 'email', 'phone', 'address', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
+      ['rate', 'paymentTerms', 'taxRate'].forEach((k) => { s[k] = num(el[k].value); });
+      s.nextNumber = Math.max(1, Math.floor(num(el.nextNumber.value)));
+      s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
+      s.bands = [...bandsEl.querySelectorAll('.rowline')].map((r) => ({
+        id: r.dataset.id, name: r.querySelector('[data-k=name]').value.trim() || 'Rate band',
+        days: r.querySelector('[data-k=days]').value, start: r.querySelector('[data-k=start]').value || '00:00',
+        end: r.querySelector('[data-k=end]').value || '00:00', rate: num(r.querySelector('[data-k=rate]').value),
+      }));
+      s.sessions = [...sessEl.querySelectorAll('.rowline')].map((r) => ({
+        name: r.querySelector('[data-k=name]').value.trim() || 'Session',
+        start: r.querySelector('[data-k=start]').value || '08:00', end: r.querySelector('[data-k=end]').value || '13:00',
+      }));
+      s.ratesChecked = true;
       save();
       app.querySelector('#saved').textContent = 'Saved.';
+      toast('Settings saved');
     };
 
     app.querySelector('#export').onclick = () =>
-      saveFile(`in-voice-in-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
+      saveFile(`invoices-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
     app.querySelector('#import').onchange = async (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -981,7 +1442,7 @@
         state = normalize(data);
         save();
         toast('Backup imported.');
-        go('#/invoices');
+        go('#/calendar');
       } catch (err) {
         toast('Could not import: ' + err.message);
       } finally {
@@ -990,10 +1451,31 @@
     };
     app.querySelector('#reset').onclick = async () => {
       const where = cloud.col ? 'everywhere (this device and the cloud)' : 'from this browser';
-      if (!await ask(`Erase all invoices, clients and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
+      if (!await ask(`Erase all sessions, invoices, practices and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
       state = defaultState();
-      save(); go('#/invoices');
+      save(); go('#/calendar');
     };
+  }
+
+  function bandRow(b, DAYS) {
+    return `<div class="rowline band" data-id="${esc(b.id)}">
+      <label class="w-name">Name<input data-k="name" value="${esc(b.name)}" placeholder="e.g. Evening"></label>
+      <label class="w-days">Applies<select data-k="days">${Object.keys(DAYS).map((k) => `<option value="${k}" ${k === b.days ? 'selected' : ''}>${DAYS[k]}</option>`).join('')}</select></label>
+      <label class="w-time">From<input type="time" data-k="start" value="${esc(b.start)}"></label>
+      <label class="w-time">To<input type="time" data-k="end" value="${esc(b.end)}"></label>
+      <label class="w-rate">£/hour<input type="number" inputmode="decimal" step="0.01" min="0" data-k="rate" value="${esc(b.rate)}"></label>
+      <button type="button" class="icon-btn danger" data-rm aria-label="Remove ${esc(b.name || 'band')}">${icon('x')}</button>
+      <p class="muted band-hint">Same From and To means all day. A To earlier than From runs past midnight.</p>
+    </div>`;
+  }
+
+  function sessionRow(ps) {
+    return `<div class="rowline sess">
+      <label class="w-name">Name<input data-k="name" value="${esc(ps.name)}" placeholder="e.g. Morning"></label>
+      <label class="w-time">From<input type="time" data-k="start" value="${esc(ps.start)}"></label>
+      <label class="w-time">To<input type="time" data-k="end" value="${esc(ps.end)}"></label>
+      <button type="button" class="icon-btn danger" data-rm aria-label="Remove ${esc(ps.name || 'session')}">${icon('x')}</button>
+    </div>`;
   }
 
   route();

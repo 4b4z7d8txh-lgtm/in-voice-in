@@ -1,7 +1,7 @@
 {
   "name": "In-Voice-In",
   "short_name": "Invoices",
-  "description": "Create, track and send invoices.",
+  "description": "Log locum GP sessions and invoice practices.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
