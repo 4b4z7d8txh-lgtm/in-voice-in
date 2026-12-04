@@ -207,35 +207,18 @@
       if (hit) st[hit[0]] = m[2]; else rest.push(ln);
     });
     PAY_KEYS.forEach(([k]) => { if (typeof st[k] !== 'string') st[k] = ''; });
+    st.sortCode = fmtSortCode(st.sortCode);
+    st.accountNumber = st.accountNumber.replace(/\D/g, '');
     st.payment = rest.join('\n').trim();
   }
 
-  // Payment details as label / shown value / value to copy (digits only for sort code and account number).
-  function paymentRows(s, inv) {
-    const digits = (v) => String(v).replace(/[\s-]/g, '');
-    return [
-      ['Bank', s.bankName], ['Account name', s.accountName],
-      ['Sort code', s.sortCode, digits(s.sortCode || '')], ['Account number', s.accountNumber, digits(s.accountNumber || '')],
-    ].filter((r) => r[1]).map(([label, value, copy]) => ({ label, value, copy: copy || value }))
-      .concat(inv && hasPayment(s) ? [{ label: 'Reference', value: inv.number, copy: inv.number }] : []);
+  // Payment details as label / value rows, for the invoice and the PDF.
+  function paymentRows(s) {
+    return [['Bank', s.bankName], ['Account name', s.accountName], ['Sort code', s.sortCode], ['Account number', s.accountNumber]]
+      .filter((r) => r[1]).map(([label, value]) => ({ label, value }));
   }
   const hasPayment = (s) => !!(s.bankName || s.accountName || s.sortCode || s.accountNumber);
-
-  async function copyText(text, label) {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch (e) {
-      // Older browsers / sandboxed frames: fall back to a hidden textarea.
-      const ta = document.createElement('textarea');
-      ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;opacity:0;top:0';
-      document.body.appendChild(ta); ta.select();
-      let ok = false;
-      try { ok = document.execCommand('copy'); } catch (err) { /* ignore */ }
-      ta.remove();
-      if (!ok) { toast('Couldn’t copy. Press and hold to select it instead.'); return; }
-    }
-    toast(label + ' copied');
-  }
+  const fmtSortCode = (v) => String(v || '').replace(/\D/g, '').slice(0, 6).replace(/(\d\d)(?=\d)/g, '$1-');
 
   function loadLocal() {
     try {
@@ -688,7 +671,7 @@
 
     // Payment details (one field per line, so each copies cleanly) and notes
     y += 8;
-    const prow = paymentRows(s, inv);
+    const prow = paymentRows(s);
     const pl = lines(s.payment, W - 2 * M);
     if (prow.length || pl.length) {
       if (y + 10 + (prow.length * 5.5) + pl.length * 4.6 > H - 15) { pdf.addPage(); y = 22; }
@@ -1304,13 +1287,11 @@
           <div class="grand"><span>Total due</span><span>${money(t.total, inv.currency)}</span></div>
         </div>
         ${hasPayment(s) || s.payment ? `<div class="notes pay"><h4>Payment details</h4>
-          ${paymentRows(s, inv).map((r, i) => `<div class="pay-row"><span class="pay-label">${esc(r.label)}</span><span class="pay-value">${esc(r.value)}</span><button type="button" class="pay-copy no-print" data-copy="${i}" aria-label="Copy ${esc(r.label.toLowerCase())}">${icon('copy')}<span>Copy</span></button></div>`).join('')}
+          ${paymentRows(s).map((r) => `<div class="pay-row"><span class="pay-label">${esc(r.label)}</span><span class="pay-value">${esc(r.value)}</span></div>`).join('')}
           ${s.payment ? `<div class="pre">${esc(s.payment)}</div>` : ''}</div>` : ''}
         ${inv.notes ? `<div class="notes pre">${esc(inv.notes)}</div>` : ''}
       </div>`;
 
-    const prows = paymentRows(s, inv);
-    app.querySelectorAll('[data-copy]').forEach((b) => b.onclick = () => { const r = prows[+b.dataset.copy]; copyText(r.copy, r.label); });
     app.querySelector('#back').onclick = () => go('#/invoices');
     app.querySelector('#edit').onclick = () => go('#/invoice/' + inv.id + '/edit');
     app.querySelector('#print').onclick = async (e) => {
@@ -1799,12 +1780,12 @@
 
         <section class="card" id="bank">
           <h3 style="margin-top:0">Bank details</h3>
-          <p class="muted">Shown on invoices, each on its own line with a Copy button, so they paste straight into a banking app.</p>
+          <p class="muted">Enter these once; they’re added to every invoice. For the sort code and account number, just type the digits.</p>
           <div class="grid">
             ${field('bankName', 'Bank', 'text', 'autocomplete="off" placeholder="e.g. Barclays"')}
             ${field('accountName', 'Account name', 'text', 'autocomplete="off" placeholder="Dr Jane Smith"')}
-            ${field('sortCode', 'Sort code', 'text', 'inputmode="numeric" autocomplete="off" placeholder="00-00-00" maxlength="8"')}
-            ${field('accountNumber', 'Account number', 'text', 'inputmode="numeric" autocomplete="off" placeholder="00000000" maxlength="12"')}
+            ${field('sortCode', 'Sort code', 'text', 'inputmode="numeric" pattern="[0-9-]*" autocomplete="off" placeholder="00-00-00" maxlength="8" data-digits="sort"')}
+            ${field('accountNumber', 'Account number', 'text', 'inputmode="numeric" pattern="[0-9]*" autocomplete="off" placeholder="00000000" maxlength="8" data-digits="acct"')}
             <label style="grid-column:1/-1">Other payment details (optional)
               <textarea name="payment" placeholder="e.g. IBAN, BIC, building society roll number">${esc(s.payment)}</textarea></label>
           </div>
@@ -1891,6 +1872,13 @@
       sessEl.insertAdjacentHTML('beforeend', sessionRow({ name: '', start: '09:00', end: '17:00' }));
       sessEl.lastElementChild.querySelector('input').focus();
     };
+    // Digits only: the dashes in a sort code are added as you type.
+    form.addEventListener('input', (e) => {
+      const t = e.target, kind = t.dataset && t.dataset.digits;
+      if (!kind) return;
+      const v = kind === 'sort' ? fmtSortCode(t.value) : t.value.replace(/\D/g, '').slice(0, 8);
+      if (v !== t.value) t.value = v;
+    });
     form.addEventListener('click', (e) => {
       const rm = e.target.closest('[data-rm]');
       if (rm) rm.closest('.rowline').remove();
@@ -1903,8 +1891,8 @@
       s.taxOverride = hasVal(el.taxOverride.value.trim()) ? Math.min(100, Math.max(0, num(el.taxOverride.value))) : '';
       s.nextNumber = Math.max(1, Math.floor(num(el.nextNumber.value)));
       s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
-      const sc = s.sortCode.replace(/\D/g, '');
-      if (sc.length === 6) s.sortCode = sc.replace(/(\d\d)(?=\d)/g, '$1-');
+      s.sortCode = fmtSortCode(s.sortCode);
+      s.accountNumber = s.accountNumber.replace(/\D/g, '');
       s.bands = [...bandsEl.querySelectorAll('.rowline')].map((r) => ({
         id: r.dataset.id, name: r.querySelector('[data-k=name]').value.trim() || 'Rate band',
         days: r.querySelector('[data-k=days]').value, start: r.querySelector('[data-k=start]').value || '00:00',
