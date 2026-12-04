@@ -25,7 +25,8 @@
   --ring: #1F6BFF;
   --badge-draft: #EEF2FA; --badge-draft-t: #4A5A85;
   --badge-sent: #E3ECFF;  --badge-sent-t: #0B4BDB;
-  --brand-bar: linear-gradient(135deg, #0A7BF5 0%, #0040D8 55%, #0030BE 100%);
+  --brand-bar: #0A4FDC; /* one flat colour, same as theme-color: iOS 26 matches the status bar to it instead of blurring */
+  --topbar-h: 64px;     /* set from the bar's real height in app.js */
   --badge-paid: #D1FAE5;  --badge-paid-t: #047857;
   --badge-over: #FEE2E2;  --badge-over-t: #B91C1C;
   /* Chart series: invoice pipeline (validated for colour-blind separation on the card surface) */
@@ -49,7 +50,7 @@
     --badge-paid: #052E2B; --badge-paid-t: #6EE7B7; --badge-over: #3B0D0D; --badge-over-t: #FCA5A5;
     --s-unbilled: #E46A22; --s-draft: #7598E6; --s-sent: #3366E2; --s-paid: #1AAA70;
     --scrim: rgba(0, 0, 0, .65); --shadow: none;
-    --brand-bar: linear-gradient(135deg, #10248C 0%, #0A1650 100%);
+    --brand-bar: #10248C;
   }
 }
 :root[data-theme=dark] {
@@ -62,7 +63,7 @@
     --badge-paid: #052E2B; --badge-paid-t: #6EE7B7; --badge-over: #3B0D0D; --badge-over-t: #FCA5A5;
     --s-unbilled: #E46A22; --s-draft: #7598E6; --s-sent: #3366E2; --s-paid: #1AAA70;
     --scrim: rgba(0, 0, 0, .65); --shadow: none;
-    --brand-bar: linear-gradient(135deg, #10248C 0%, #0A1650 100%);
+    --brand-bar: #10248C;
 }
 
 /* ---------- Base ---------- */
@@ -70,8 +71,9 @@
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0; font: 16px/1.5 var(--font); background: var(--bg); color: var(--text);
-  overflow-x: clip; padding-bottom: var(--tabbar);
+  overflow-x: clip; padding-bottom: var(--tabbar); padding-top: var(--topbar-h);
 }
+html { scroll-padding-top: calc(var(--topbar-h) + 8px); }
 h1, h2, h3 { font-family: var(--font-head); font-weight: 600; line-height: 1.2; letter-spacing: -.01em; }
 h2 { font-size: 20px; } h3 { font-size: 17px; }
 a { color: var(--link); }
@@ -90,6 +92,8 @@ main:focus { outline: none; }
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: calc(env(safe-area-inset-top) + 14px) max(24px, calc((100vw - 1000px) / 2 + 16px), env(safe-area-inset-right)) 10px max(24px, calc((100vw - 1000px) / 2 + 16px), env(safe-area-inset-left));
   background: var(--brand-bar); color: #fff;
+  /* Fixed to the top, like Milo: iOS 26 blurs the top of the screen unless a fixed, solid bar sits there. */
+  position: fixed; top: 0; left: 0; right: 0; z-index: 30;
 }
 .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .brand h1 { font-size: 19px; margin: 0; color: #fff; }
@@ -226,7 +230,7 @@ tr.clickable:focus-visible { outline-offset: -2px; }
 .dialog { background: var(--card); color: var(--text); border-radius: 12px; padding: 20px; width: min(420px, 100%); box-shadow: 0 10px 40px rgba(0,0,0,.25); animation: rise 160ms ease-out; }
 .dialog p { margin: 0 0 18px; }
 /* Toasts sit at the top, clear of the status bar, so they never cover buttons at the bottom of the page. */
-.toasts { position: fixed; left: 50%; transform: translateX(-50%); top: calc(env(safe-area-inset-top) + 12px); z-index: 60; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
+.toasts { position: fixed; left: 50%; transform: translateX(-50%); top: calc(var(--topbar-h) + 10px); z-index: 60; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
 .toast {
   display: flex; align-items: center; gap: 16px; background: #0F1A4A; color: #fff; padding: 8px 8px 8px 16px;
   border-radius: 10px; font-size: 15px; box-shadow: 0 8px 24px rgba(0,0,0,.25); animation: drop 160ms ease-out; min-height: 44px;
