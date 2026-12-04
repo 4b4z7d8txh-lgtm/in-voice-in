@@ -90,7 +90,6 @@ main:focus { outline: none; }
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: calc(env(safe-area-inset-top) + 14px) max(24px, calc((100vw - 1000px) / 2 + 16px), env(safe-area-inset-right)) 10px max(24px, calc((100vw - 1000px) / 2 + 16px), env(safe-area-inset-left));
   background: var(--brand-bar); color: #fff;
-  /* Not sticky on purpose: iOS 26 draws its frosted glass over anything pinned to the top, which blurred the title. */
 }
 .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .brand h1 { font-size: 19px; margin: 0; color: #fff; }
@@ -250,12 +249,6 @@ tr.clickable:focus-visible { outline-offset: -2px; }
   .no-print, .editbar, .skip { display: none !important; }
   main { margin: 0; max-width: none; padding: 0; }
   .invoice-doc { border: none; padding: 0; box-shadow: none; }
-}
-
-/* iPhone home-screen app, upright: never let the title slide under the clock, even when iOS reports no status bar. */
-@media (orientation: portrait) {
-  .ios-app .topbar { padding-top: max(calc(env(safe-area-inset-top) + 14px), 66px); }
-  .ios-app .toasts { top: max(calc(env(safe-area-inset-top) + 12px), 62px); }
 }
 
 /* ---------- Tablets ---------- */
