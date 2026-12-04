@@ -149,7 +149,8 @@
     settings: {
       schema: SCHEMA,
       name: '', gmc: '', email: '', phone: '', address: '', taxId: '',
-      payment: '',
+      bankName: '', accountName: '', sortCode: '', accountNumber: '',
+      payment: '',           // other payment details (IBAN, building society roll no. …)
       currency: 'GBP', taxRate: 0, paymentTerms: 30,
       prefix: 'INV-', nextNumber: 1,
       notes: 'Thank you.',
@@ -186,8 +187,54 @@
       if (st.notes === 'Thank you for your business.') st.notes = 'Thank you.';
       st.schema = SCHEMA;
     }
+    // Older data kept bank details in one text box: split recognised lines into their own fields once.
+    if (!(data.settings && 'accountNumber' in data.settings)) splitPayment(st);
     out.clients.forEach((c, i) => { if (!c.color) c.color = PALETTE[i % PALETTE.length]; });
     return out;
+  }
+
+  const PAY_KEYS = [
+    ['bankName', /^bank(\s*name)?$/i],
+    ['accountName', /^(account|acc|a\/c)\.?\s*(name|holder|title)$|^(payee|name)$/i],
+    ['sortCode', /^sort\s*code$/i],
+    ['accountNumber', /^(account|acc|a\/c)\.?\s*(number|no\.?)$/i],
+  ];
+  function splitPayment(st) {
+    const rest = [];
+    String(st.payment || '').split('\n').forEach((ln) => {
+      const m = ln.match(/^\s*([^:]+?)\s*:\s*(.*?)\s*$/);
+      const hit = m && m[2] && PAY_KEYS.find(([k, re]) => re.test(m[1]) && !st[k]);
+      if (hit) st[hit[0]] = m[2]; else rest.push(ln);
+    });
+    PAY_KEYS.forEach(([k]) => { if (typeof st[k] !== 'string') st[k] = ''; });
+    st.payment = rest.join('\n').trim();
+  }
+
+  // Payment details as label / shown value / value to copy (digits only for sort code and account number).
+  function paymentRows(s, inv) {
+    const digits = (v) => String(v).replace(/[\s-]/g, '');
+    return [
+      ['Bank', s.bankName], ['Account name', s.accountName],
+      ['Sort code', s.sortCode, digits(s.sortCode || '')], ['Account number', s.accountNumber, digits(s.accountNumber || '')],
+    ].filter((r) => r[1]).map(([label, value, copy]) => ({ label, value, copy: copy || value }))
+      .concat(inv && hasPayment(s) ? [{ label: 'Reference', value: inv.number, copy: inv.number }] : []);
+  }
+  const hasPayment = (s) => !!(s.bankName || s.accountName || s.sortCode || s.accountNumber);
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      // Older browsers / sandboxed frames: fall back to a hidden textarea.
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;opacity:0;top:0';
+      document.body.appendChild(ta); ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (err) { /* ignore */ }
+      ta.remove();
+      if (!ok) { toast('Couldn’t copy. Press and hold to select it instead.'); return; }
+    }
+    toast(label + ' copied');
   }
 
   function loadLocal() {
@@ -639,14 +686,17 @@
     y += 2.5;
     text('Total due', tx, y, { bold: true, size: 12 }); text(m(t.total), R, y, { bold: true, size: 12, align: 'right' });
 
-    // Payment details and notes
+    // Payment details (one field per line, so each copies cleanly) and notes
     y += 8;
-    if (s.payment) {
-      const pl = lines(s.payment, W - 2 * M);
-      if (y + 10 + pl.length * 4.6 > H - 15) { pdf.addPage(); y = 22; }
+    const prow = paymentRows(s, inv);
+    const pl = lines(s.payment, W - 2 * M);
+    if (prow.length || pl.length) {
+      if (y + 10 + (prow.length * 5.5) + pl.length * 4.6 > H - 15) { pdf.addPage(); y = 22; }
       y += 6;
       text('PAYMENT DETAILS', M, y, { size: 8, bold: true, color: muted });
-      y = block(pl, M, y + 5);
+      y += 5;
+      prow.forEach((r) => { text(r.label, M, y, { color: muted }); text(r.value, M + 36, y, { bold: true }); y += 5.5; });
+      if (pl.length) y = block(pl, M, y + (prow.length ? 1 : 0));
     }
     if (inv.notes) {
       const n = lines(inv.notes, W - 2 * M);
@@ -1253,10 +1303,14 @@
           ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
           <div class="grand"><span>Total due</span><span>${money(t.total, inv.currency)}</span></div>
         </div>
-        ${s.payment ? `<div class="notes"><h4>Payment details</h4><div class="pre">${esc(s.payment)}</div></div>` : ''}
+        ${hasPayment(s) || s.payment ? `<div class="notes pay"><h4>Payment details</h4>
+          ${paymentRows(s, inv).map((r, i) => `<div class="pay-row"><span class="pay-label">${esc(r.label)}</span><span class="pay-value">${esc(r.value)}</span><button type="button" class="pay-copy no-print" data-copy="${i}" aria-label="Copy ${esc(r.label.toLowerCase())}">${icon('copy')}<span>Copy</span></button></div>`).join('')}
+          ${s.payment ? `<div class="pre">${esc(s.payment)}</div>` : ''}</div>` : ''}
         ${inv.notes ? `<div class="notes pre">${esc(inv.notes)}</div>` : ''}
       </div>`;
 
+    const prows = paymentRows(s, inv);
+    app.querySelectorAll('[data-copy]').forEach((b) => b.onclick = () => { const r = prows[+b.dataset.copy]; copyText(r.copy, r.label); });
     app.querySelector('#back').onclick = () => go('#/invoices');
     app.querySelector('#edit').onclick = () => go('#/invoice/' + inv.id + '/edit');
     app.querySelector('#print').onclick = async (e) => {
@@ -1740,8 +1794,19 @@
             ${field('email', 'Email', 'email', 'autocomplete="email"')}
             ${field('phone', 'Phone', 'tel', 'autocomplete="tel"')}
             <label style="grid-column:1/-1">Address<textarea name="address" autocomplete="street-address">${esc(s.address)}</textarea></label>
-            <label style="grid-column:1/-1">Payment details (shown on invoices)
-              <textarea name="payment" placeholder="Bank: …&#10;Account name: …&#10;Sort code: 00-00-00&#10;Account number: 00000000">${esc(s.payment)}</textarea></label>
+          </div>
+        </section>
+
+        <section class="card" id="bank">
+          <h3 style="margin-top:0">Bank details</h3>
+          <p class="muted">Shown on invoices, each on its own line with a Copy button, so they paste straight into a banking app.</p>
+          <div class="grid">
+            ${field('bankName', 'Bank', 'text', 'autocomplete="off" placeholder="e.g. Barclays"')}
+            ${field('accountName', 'Account name', 'text', 'autocomplete="off" placeholder="Dr Jane Smith"')}
+            ${field('sortCode', 'Sort code', 'text', 'inputmode="numeric" autocomplete="off" placeholder="00-00-00" maxlength="8"')}
+            ${field('accountNumber', 'Account number', 'text', 'inputmode="numeric" autocomplete="off" placeholder="00000000" maxlength="12"')}
+            <label style="grid-column:1/-1">Other payment details (optional)
+              <textarea name="payment" placeholder="e.g. IBAN, BIC, building society roll number">${esc(s.payment)}</textarea></label>
           </div>
         </section>
 
@@ -1833,11 +1898,13 @@
     form.onsubmit = (e) => {
       e.preventDefault();
       const el = form.elements;
-      ['name', 'gmc', 'email', 'phone', 'address', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
+      ['name', 'gmc', 'email', 'phone', 'address', 'bankName', 'accountName', 'sortCode', 'accountNumber', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
       ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected'].forEach((k) => { s[k] = num(el[k].value); });
       s.taxOverride = hasVal(el.taxOverride.value.trim()) ? Math.min(100, Math.max(0, num(el.taxOverride.value))) : '';
       s.nextNumber = Math.max(1, Math.floor(num(el.nextNumber.value)));
       s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
+      const sc = s.sortCode.replace(/\D/g, '');
+      if (sc.length === 6) s.sortCode = sc.replace(/(\d\d)(?=\d)/g, '$1-');
       s.bands = [...bandsEl.querySelectorAll('.rowline')].map((r) => ({
         id: r.dataset.id, name: r.querySelector('[data-k=name]').value.trim() || 'Rate band',
         days: r.querySelector('[data-k=days]').value, start: r.querySelector('[data-k=start]').value || '00:00',

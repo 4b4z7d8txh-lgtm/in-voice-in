@@ -224,6 +224,13 @@ tr.clickable:focus-visible { outline-offset: -2px; }
 .invoice-doc .parties h4 { margin: 0 0 6px; font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .invoice-doc .pre { white-space: pre-line; }
 .invoice-doc .notes { margin-top: 32px; font-size: 15px; }
+.invoice-doc .pay-row { display: flex; align-items: center; gap: 12px; padding: 4px 0; border-top: 1px solid var(--border); }
+.invoice-doc .pay-row:first-of-type { border-top: none; }
+.invoice-doc .pay-label { color: var(--muted); width: 9em; flex: none; }
+.invoice-doc .pay-value { flex: 1; font-weight: 600; font-variant-numeric: tabular-nums; user-select: all; -webkit-user-select: all; overflow-wrap: anywhere; }
+.invoice-doc .pay-copy { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; padding: 4px 10px; min-height: 36px; }
+.invoice-doc .pay .pre { margin-top: 8px; }
+@media (max-width: 640px) { .invoice-doc .pay-label { width: 7.5em; } .invoice-doc .pay-copy span { display: none; } .invoice-doc .pay-copy { min-height: 44px; min-width: 44px; justify-content: center; } }
 
 /* ---------- Dialogs & toasts ---------- */
 .modal { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 16px; background: var(--scrim); animation: fade 120ms ease-out; }
