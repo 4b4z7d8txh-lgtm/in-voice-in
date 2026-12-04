@@ -10,6 +10,13 @@
   const HOSTED = !!(window.claude && typeof window.claude.use === 'function');
   const TOUCH = window.matchMedia && matchMedia('(pointer: coarse)').matches;
 
+  // The top bar is fixed, so the page is padded by its real height (it wraps on narrow screens).
+  const topbar = document.querySelector('.topbar');
+  const setTopbarH = () => document.documentElement.style.setProperty('--topbar-h', topbar.offsetHeight + 'px');
+  setTopbarH();
+  if (window.ResizeObserver) new ResizeObserver(setTopbarH).observe(topbar);
+  else window.addEventListener('resize', setTopbarH);
+
   // Installed / GitHub Pages version: cache the app so it opens offline.
   if (!HOSTED && 'serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
