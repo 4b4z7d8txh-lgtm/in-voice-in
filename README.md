@@ -29,7 +29,9 @@ python3 -m http.server 8000   # then visit http://localhost:8000
 - **Monthly invoices:** the month summary shows hours and amounts per practice, with one button to invoice that practice's sessions. Invoiced sessions are locked until the invoice is deleted.
 - **Invoices:** GMC number, period covered, bank details, one line per session and rate band, VAT only if you charge it. PDF download (share sheet on phones).
 - **GBP and UK formats** throughout; weeks start on Monday.
-- **Dashboard:** not yet invoiced, awaiting payment, overdue, paid.
+- **Dashboard:** for each UK tax year (April to March), a stacked column chart of £ per month coloured by status (not invoiced, draft, sent, paid), a donut of the year's split by status, and a table view.
+- **Tax set-aside:** enter your yearly salary and expenses in Settings → Tax return. The Dashboard estimates the extra income tax and Class 4 NI on your locum profit (England, Wales and NI rates, 2024/25–2027/28) and shows how much to put aside per invoice, per month and per tax year. A fixed % can be set instead (e.g. Scottish taxpayers). An estimate, not tax advice.
+- **Practices** are managed in Settings.
 - **Backup:** export and import all data as JSON.
 
 ## Data

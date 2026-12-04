@@ -150,6 +150,10 @@
       bands: defaultBands(), // time-of-day / weekend rates, first match wins
       sessions: defaultSessions(),
       ratesChecked: false,
+      taxSalary: 0,          // yearly salary from employment (PAYE), before tax
+      taxExpenses: 0,        // yearly allowable locum expenses (indemnity, GMC, BMA, travel…)
+      taxExpected: 0,        // expected locum income this tax year (optional: sets the rate early in the year)
+      taxOverride: '',       // fixed % to set aside instead of the estimate (e.g. Scottish taxpayers)
     },
     clients: [],   // GP practices
     invoices: [],
@@ -717,7 +721,7 @@
     const parts = currentPath().replace(/^#\/?/, '').split('/');
     const view = parts[0] || 'calendar';
     document.querySelectorAll('.tabs button').forEach((b) => {
-      const on = b.dataset.view === (view === 'invoice' ? 'invoices' : view);
+      const on = b.dataset.view === (view === 'invoice' ? 'invoices' : view === 'clients' ? 'settings' : view);
       b.classList.toggle('active', on);
       if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
     });
@@ -730,7 +734,8 @@
       return parts[2] === 'edit' ? renderEditor(inv) : renderPreview(inv);
     }
     if (view === 'clients') return renderClients(parts[1]);
-    if (view === 'settings') return renderSettings();
+    if (view === 'settings') return renderSettings(parts[1]);
+    if (view === 'dashboard') return renderDashboard();
     if (view === 'invoices') return renderInvoices();
     return renderCalendar();
   }
@@ -746,7 +751,7 @@
     }
   });
   app.addEventListener('keydown', (e) => {
-    const row = e.target.closest('tr[data-id]');
+    const row = e.target.closest('tr[data-id], tr[data-client], tr[data-inv]');
     if (row && e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); row.click(); }
   });
 
@@ -1077,7 +1082,7 @@
             </select>
           </label>
         </div>
-        ${state.clients.length ? '' : '<p class="muted">Tip: add practices on the <a href="#" data-go="#/clients">Practices</a> tab first.</p>'}
+        ${state.clients.length ? '' : '<p class="muted">Tip: add practices in <a href="#" data-go="#/settings">Settings</a> first.</p>'}
       </div>
 
       <div class="card">
@@ -1286,15 +1291,41 @@
     };
   }
 
-  // ---------- Practices ----------
+  // ---------- Practices (edited from Settings) ----------
+
+  function practicesCard() {
+    return `<section class="card" id="practices">
+        <div class="row between" style="margin-bottom:12px">
+          <h3 style="margin:0">Practices</h3>
+          <button class="primary" type="button" data-go="#/clients/new">${icon('plus')}New practice</button>
+        </div>
+        ${state.clients.length ? `
+        <table class="list client-list">
+          <thead><tr><th>Practice</th><th>Contact</th><th class="num">Not invoiced</th><th class="num">Invoiced</th></tr></thead>
+          <tbody>
+            ${state.clients.map((c) => {
+              const open = state.shifts.filter((sh) => sh.clientId === c.id && unbilled(sh)).reduce((a, sh) => a + priceShift(sh).amount, 0);
+              const billed = state.invoices.filter((i) => i.clientId === c.id).reduce((a, i) => a + totals(i).total, 0);
+              return `<tr class="clickable" data-client="${esc(c.id)}" tabindex="0" role="link" aria-label="${esc(c.name)}">
+                <td><span class="dot" style="--c:${esc(c.color)}" aria-hidden="true"></span><strong>${esc(c.name)}</strong>${c.customRates ? ' <span class="badge">Own rates</span>' : ''}</td>
+                <td>${esc(c.contact || c.email)}</td>
+                <td class="num">${money(open)}</td><td class="num">${money(billed)}</td></tr>`;
+            }).join('')}
+          </tbody>
+        </table>` : '<div class="empty">No practices yet. Add the surgeries you do locum work for.</div>'}
+      </section>`;
+  }
 
   function renderClients(editId) {
     const blank = { id: '', name: '', contact: '', email: '', phone: '', address: '', customRates: false, rates: { standard: '', bands: {} } };
     const editing = editId === 'new' ? blank : clientById(editId);
+    if (!editing) return go('#/settings');
     const st = state.settings;
 
     app.innerHTML = `
-      ${editing ? `
+      <div class="row between" style="margin-bottom:16px">
+        <button class="link" id="back">${icon('back')}Settings</button>
+      </div>
       <div class="card">
         <h3 style="margin-top:0">${editing.id ? 'Edit practice' : 'New practice'}</h3>
         <form id="client-form" class="grid">
@@ -1320,32 +1351,8 @@
             ${editing.id ? `<button type="button" class="danger" id="delete" style="margin-left:auto">${icon('trash')}Delete</button>` : ''}
           </div>
         </form>
-      </div>` : ''}
-      <div class="card">
-        <div class="row between" style="margin-bottom:12px">
-          <strong>Practices</strong>
-          <button class="primary" id="new-client">${icon('plus')}New practice</button>
-        </div>
-        ${state.clients.length ? `
-        <table class="list client-list">
-          <thead><tr><th>Practice</th><th>Contact</th><th class="num">Not invoiced</th><th class="num">Invoiced</th></tr></thead>
-          <tbody>
-            ${state.clients.map((c) => {
-              const open = state.shifts.filter((sh) => sh.clientId === c.id && unbilled(sh)).reduce((a, sh) => a + priceShift(sh).amount, 0);
-              const billed = state.invoices.filter((i) => i.clientId === c.id).reduce((a, i) => a + totals(i).total, 0);
-              return `<tr class="clickable" data-id="${esc(c.id)}" tabindex="0" role="link" aria-label="${esc(c.name)}">
-                <td><span class="dot" style="--c:${esc(c.color)}" aria-hidden="true"></span><strong>${esc(c.name)}</strong>${c.customRates ? ' <span class="badge">Own rates</span>' : ''}</td>
-                <td>${esc(c.contact || c.email)}</td>
-                <td class="num">${money(open)}</td><td class="num">${money(billed)}</td></tr>`;
-            }).join('')}
-          </tbody>
-        </table>` : '<div class="empty">No practices yet. Add the surgeries you do locum work for.</div>'}
       </div>`;
 
-    app.querySelector('#new-client').onclick = () => go('#/clients/new');
-    app.querySelectorAll('tr[data-id]').forEach((tr) => tr.onclick = () => go('#/clients/' + tr.dataset.id));
-
-    if (!editing) return;
     const form = app.querySelector('#client-form');
     form.elements['name'].focus();
     form.elements.customRates.onchange = (e) => { form.querySelector('.rate-grid').hidden = !e.target.checked; };
@@ -1368,23 +1375,355 @@
         lastClientId = c.id;
       }
       state.clients.sort((a, b) => a.name.localeCompare(b.name));
-      save(); go('#/clients');
+      save(); go('#/settings');
+      toast('Practice saved');
     };
-    app.querySelector('#cancel').onclick = () => go('#/clients');
+    app.querySelector('#back').onclick = () => go('#/settings');
+    app.querySelector('#cancel').onclick = () => go('#/settings');
     const del = app.querySelector('#delete');
     if (del) del.onclick = () =>
-      removeWithUndo('clients', editing, `${editing.name} deleted`, () => go('#/clients'));
+      removeWithUndo('clients', editing, `${editing.name} deleted`, () => go('#/settings'));
   }
+
+  // ---------- Tax (UK, England / Wales / Northern Ireland) ----------
+  // Self-employed locum profit sits on top of any salary: the salary uses the personal allowance and
+  // the lower bands first, so the extra income tax is tax(salary + profit) - tax(salary). Class 4 NI is
+  // charged on the profit alone. Class 2 NI is no longer payable (from 2024/25).
+  // Rates and thresholds are frozen from 2024/25 to 2027/28.
+  const TAX = { pa: 12570, taperFrom: 100000, basicBand: 37700, addFrom: 125140, basic: 0.2, higher: 0.4, add: 0.45,
+    c4Lower: 12570, c4Upper: 50270, c4Main: 0.06, c4Upper2: 0.02 };
+
+  function incomeTax(income) {
+    income = Math.max(0, income);
+    const pa = Math.max(0, TAX.pa - Math.max(0, income - TAX.taperFrom) / 2);
+    const taxable = Math.max(0, income - pa);
+    return Math.min(taxable, TAX.basicBand) * TAX.basic
+      + Math.max(0, Math.min(taxable, TAX.addFrom) - TAX.basicBand) * TAX.higher
+      + Math.max(0, taxable - TAX.addFrom) * TAX.add;
+  }
+  const class4 = (p) => Math.max(0, Math.min(p, TAX.c4Upper) - TAX.c4Lower) * TAX.c4Main + Math.max(0, p - TAX.c4Upper) * TAX.c4Upper2;
+
+  // -> { earnings, basis, profit, incomeTax, ni, total, rate }  rate = share of each £ earned to put aside
+  function taxPlan(earnings) {
+    const s = state.settings;
+    const basis = Math.max(earnings, num(s.taxExpected));
+    const profit = Math.max(0, basis - num(s.taxExpenses));
+    const salary = Math.max(0, num(s.taxSalary));
+    const it = incomeTax(salary + profit) - incomeTax(salary);
+    const ni = class4(profit);
+    const estRate = basis > 0 ? (it + ni) / basis : 0;
+    const override = hasVal(s.taxOverride) ? num(s.taxOverride) / 100 : null;
+    const rate = override != null ? override : estRate;
+    return { earnings, basis, profit, incomeTax: it, ni, rate, override: override != null, total: round2(earnings * rate) };
+  }
+
+  // ---------- Dashboard ----------
+
+  // UK tax years run 6 April to 5 April; sole traders may treat 31 March as the year end,
+  // so a tax year here is the twelve calendar months April to March.
+  const taxYearOf = (iso) => { const y = +iso.slice(0, 4), m = +iso.slice(5, 7); return m >= 4 ? y : y - 1; };
+  const tyLabel = (y) => `${y}/${String((y + 1) % 100).padStart(2, '0')}`;
+  const tyMonths = (y) => Array.from({ length: 12 }, (_, i) => { const m = (i + 3) % 12 + 1; return `${m >= 4 ? y : y + 1}-${String(m).padStart(2, '0')}`; });
+  const monthShort = (ym) => dateOf(ym + '-01').toLocaleDateString(LOCALE, { month: 'short' });
+  const monthLong = (ym) => dateOf(ym + '-01').toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' });
+
+  const CATS = [
+    { key: 'unbilled', label: 'Not invoiced' },
+    { key: 'draft', label: 'Draft' },
+    { key: 'sent', label: 'Sent' },
+    { key: 'paid', label: 'Paid' },
+  ];
+  // Invoices count towards the month of the work (start of the invoice period), else the issue date.
+  const invDate = (inv) => (inv.period && inv.period.from) || inv.issueDate || today();
+  const invNet = (inv) => { const t = totals(inv); return round2(t.subtotal - t.discount); }; // VAT is not income
+  const invCat = (inv) => (inv.status === 'paid' ? 'paid' : inv.status === 'sent' ? 'sent' : 'draft');
+
+  // Every amount earned, as { date, cat, amount, inv? }, in the default currency.
+  function earningsEntries() {
+    const cur = state.settings.currency;
+    const out = state.shifts.filter(unbilled).map((sh) => ({ date: sh.date, cat: 'unbilled', amount: priceShift(sh).amount }));
+    state.invoices.forEach((inv) => {
+      if ((inv.currency || cur) !== cur) return;
+      out.push({ date: invDate(inv), cat: invCat(inv), amount: invNet(inv), inv });
+    });
+    return out.filter((e) => e.date && e.amount);
+  }
+
+  let dashYear = taxYearOf(today());
+
+  function niceMax(v) {
+    if (v <= 0) return { max: 1000, step: 250 };
+    const raw = v / 4;
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 2.5, 5, 10].map((k) => k * p).find((k) => k >= raw);
+    return { max: step * Math.ceil(v / step), step };
+  }
+  const moneyShort = (n) => n >= 1000 ? '£' + (n / 1000).toLocaleString(LOCALE, { maximumFractionDigits: 1 }) + 'k' : '£' + Math.round(n);
+  const pct = (r) => (r * 100).toLocaleString(LOCALE, { maximumFractionDigits: 1 }) + '%';
+
+  function renderDashboard() {
+    const all = earningsEntries();
+    const years = [...new Set(all.map((e) => taxYearOf(e.date)).concat(taxYearOf(today())))].sort((a, b) => a - b);
+    const months = tyMonths(dashYear);
+    const inYear = all.filter((e) => taxYearOf(e.date) === dashYear);
+    const byMonth = months.map((ym) => {
+      const row = { ym, unbilled: 0, draft: 0, sent: 0, paid: 0 };
+      inYear.filter((e) => e.date.slice(0, 7) === ym).forEach((e) => { row[e.cat] += e.amount; });
+      row.total = CATS.reduce((a, c) => a + row[c.key], 0);
+      return row;
+    });
+    const sums = { unbilled: 0, draft: 0, sent: 0, paid: 0 };
+    inYear.forEach((e) => { sums[e.cat] += e.amount; });
+    const earned = CATS.reduce((a, c) => a + sums[c.key], 0);
+    const plan = taxPlan(earned);
+    const s = state.settings;
+    const taxSetUp = num(s.taxSalary) > 0 || num(s.taxExpenses) > 0 || num(s.taxExpected) > 0 || hasVal(s.taxOverride);
+    const t = today();
+    const overdue = inYear.filter((e) => e.inv && statusOf(e.inv) === 'overdue').reduce((a, e) => a + e.amount, 0);
+
+    app.innerHTML = `
+      <div class="dash-head">
+        <div class="year-pick" role="group" aria-label="Tax year">
+          <button class="icon-btn" id="ty-prev" aria-label="Previous tax year">${icon('back')}</button>
+          <h2 id="ty-title">Tax year ${tyLabel(dashYear)}</h2>
+          <button class="icon-btn flip" id="ty-next" aria-label="Next tax year">${icon('back')}</button>
+        </div>
+        <span class="muted">April ${dashYear} – March ${dashYear + 1}${dashYear === taxYearOf(t) ? ' · this year' : ''}</span>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="label">Earned (logged)</div><div class="value">${money(earned)}</div></div>
+        <div class="stat"><div class="label">Paid</div><div class="value">${money(sums.paid)}</div></div>
+        <div class="stat ${overdue > 0 ? 'overdue' : ''}"><div class="label">Awaiting payment</div><div class="value">${money(sums.sent)}</div></div>
+        <div class="stat"><div class="label">Tax to set aside</div><div class="value">${money(plan.total)}</div></div>
+      </div>
+
+      <section class="card viz" aria-labelledby="h-earn">
+        <div class="row between viz-top">
+          <h3 id="h-earn">Earnings by month</h3>
+          ${legend()}
+        </div>
+        <div class="dash-grid">
+          <div class="cols-wrap" id="cols"></div>
+          <div class="pie-wrap" id="pie"></div>
+        </div>
+        <details class="table-view">
+          <summary>Show as a table</summary>
+          <div class="scroll-x"><table>
+            <thead><tr><th>Month</th>${CATS.map((c) => `<th class="num">${c.label}</th>`).join('')}<th class="num">Total</th></tr></thead>
+            <tbody>${byMonth.map((r) => `<tr><td>${esc(monthLong(r.ym))}</td>${CATS.map((c) => `<td class="num">${money(r[c.key])}</td>`).join('')}<td class="num"><strong>${money(r.total)}</strong></td></tr>`).join('')}
+              <tr class="tot"><td><strong>Year</strong></td>${CATS.map((c) => `<td class="num"><strong>${money(sums[c.key])}</strong></td>`).join('')}<td class="num"><strong>${money(earned)}</strong></td></tr></tbody>
+          </table></div>
+        </details>
+        <p class="muted small-note">Amounts before VAT. Not invoiced includes sessions booked for later in the month or year. Invoices count in the month the work started.</p>
+      </section>
+
+      <section class="card" aria-labelledby="h-tax">
+        <div class="row between">
+          <h3 id="h-tax" style="margin:0">Tax return ${tyLabel(dashYear)}</h3>
+          <button class="small" data-go="#/settings/tax">${taxSetUp ? 'Tax settings' : 'Set up'}</button>
+        </div>
+        ${taxSetUp ? '' : `<p class="note-box">Add your yearly salary and expenses in <a href="#" data-go="#/settings/tax">Settings</a> for an accurate figure. Until then the estimate assumes locum work is your only income.</p>`}
+        <div class="tax-sum">
+          <div class="rate-big"><span class="muted">Set aside</span><strong>${pct(plan.rate)}</strong><span class="muted">of every £ you invoice</span></div>
+          <dl class="tax-lines">
+            <div><dt>Locum income${plan.basis > earned ? ' (expected)' : ''}</dt><dd>${money(plan.basis)}</dd></div>
+            <div><dt>Less expenses</dt><dd>−${money(Math.min(num(s.taxExpenses), plan.basis))}</dd></div>
+            <div><dt>Taxable profit</dt><dd>${money(plan.profit)}</dd></div>
+            <div><dt>Salary (taxed through PAYE)</dt><dd>${money(num(s.taxSalary))}</dd></div>
+            <div><dt>Extra income tax</dt><dd>${money(plan.incomeTax)}</dd></div>
+            <div><dt>Class 4 National Insurance</dt><dd>${money(plan.ni)}</dd></div>
+            <div class="grand"><dt>Set aside for ${money(earned)} logged</dt><dd>${money(plan.total)}</dd></div>
+          </dl>
+        </div>
+        ${plan.override ? `<p class="muted small-note">Using your fixed rate of ${pct(plan.rate)} from Settings (the estimate would be ${pct(plan.basis ? (plan.incomeTax + plan.ni) / plan.basis : 0)}).</p>` : ''}
+        <p class="muted small-note">Pay by <strong>31 January ${dashYear + 2}</strong> (self assessment for ${tyLabel(dashYear)}). If your bill is over £1,000 HMRC may also ask for payments on account towards the next year, due 31 January and 31 July. England, Wales and NI rates; Scottish taxpayers should set a fixed rate in Settings. This is an estimate, not tax advice.</p>
+
+        <h4 class="sub">By month</h4>
+        <table class="tax-table">
+          <thead><tr><th>Month</th><th class="num">Earned</th><th class="num">Set aside</th></tr></thead>
+          <tbody>${byMonth.filter((r) => r.total).map((r) => `<tr><td>${esc(monthLong(r.ym))}</td><td class="num">${money(r.total)}</td><td class="num"><strong>${money(round2(r.total * plan.rate))}</strong></td></tr>`).join('') || '<tr><td colspan="3" class="muted">Nothing logged in this tax year yet.</td></tr>'}</tbody>
+        </table>
+
+        <h4 class="sub">By invoice</h4>
+        ${inYear.some((e) => e.inv) ? `<table class="tax-table inv-tax">
+          <thead><tr><th>Invoice</th><th>Practice</th><th>Status</th><th class="num">Amount</th><th class="num">Set aside</th></tr></thead>
+          <tbody>${inYear.filter((e) => e.inv).sort((a, b) => b.date.localeCompare(a.date)).map((e) => {
+            const c = clientById(e.inv.clientId), st = statusOf(e.inv);
+            return `<tr class="clickable" data-inv="${esc(e.inv.id)}" tabindex="0" role="link" aria-label="${esc(e.inv.number)}, set aside ${esc(money(round2(e.amount * plan.rate)))}">
+              <td><strong>${esc(e.inv.number)}</strong><div class="muted sm">${fmtDate(e.date)}</div></td><td>${c ? esc(c.name) : '<span class="muted">No practice</span>'}</td>
+              <td><span class="badge ${st}">${st}</span></td><td class="num">${money(e.amount)}</td><td class="num"><strong>${money(round2(e.amount * plan.rate))}</strong></td></tr>`;
+          }).join('')}</tbody>
+        </table>` : '<p class="muted">No invoices in this tax year yet.</p>'}
+
+        <h4 class="sub">By tax year</h4>
+        <table class="tax-table">
+          <thead><tr><th>Tax year</th><th class="num">Earned</th><th class="num">Rate</th><th class="num">Set aside</th></tr></thead>
+          <tbody>${years.slice().reverse().map((y) => {
+            const e = all.filter((x) => taxYearOf(x.date) === y).reduce((a, x) => a + x.amount, 0);
+            const p = taxPlan(e);
+            return `<tr class="${y === dashYear ? 'cur' : ''}"><td>${tyLabel(y)}</td><td class="num">${money(e)}</td><td class="num">${pct(p.rate)}</td><td class="num"><strong>${money(p.total)}</strong></td></tr>`;
+          }).join('')}</tbody>
+        </table>
+        <p class="muted small-note">Other years use this year’s salary and expenses.</p>
+      </section>`;
+
+    app.querySelector('#ty-prev').onclick = () => { dashYear--; renderDashboard(); };
+    app.querySelector('#ty-next').onclick = () => { dashYear++; renderDashboard(); };
+    app.querySelectorAll('tr[data-inv]').forEach((tr) => tr.onclick = () => go('#/invoice/' + tr.dataset.inv));
+    drawColumns(byMonth);
+    drawPie(sums, earned);
+  }
+
+  function legend() {
+    return `<ul class="legend">${CATS.map((c) => `<li><span class="sw" style="background:var(--s-${c.key})"></span>${c.label}</li>`).join('')}</ul>`;
+  }
+
+  // Shared hover tooltip for both charts.
+  function tipFor(wrap) {
+    let tip = wrap.querySelector('.tip');
+    if (!tip) { tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true; wrap.appendChild(tip); }
+    return {
+      show(html, x, y) {
+        tip.innerHTML = html; tip.hidden = false;
+        const w = tip.offsetWidth, W = wrap.clientWidth;
+        tip.style.left = Math.max(0, Math.min(W - w, x - w / 2)) + 'px';
+        tip.style.top = Math.max(0, y - tip.offsetHeight - 10) + 'px';
+      },
+      hide() { tip.hidden = true; },
+    };
+  }
+  const tipRows = (rows) => rows.map((r) => `<div class="tip-row"><span class="sw" style="background:var(--s-${r.key})"></span><span>${esc(r.label)}</span><strong>${money(r.v)}</strong></div>`).join('');
+
+  function drawColumns(byMonth) {
+    const wrap = app.querySelector('#cols');
+    const W = Math.max(280, wrap.clientWidth || 600), H = 260;
+    const padL = 44, padR = 4, padT = 12, padB = 26;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const { max, step } = niceMax(Math.max(...byMonth.map((r) => r.total)));
+    const y = (v) => padT + plotH - (v / max) * plotH;
+    const slot = plotW / byMonth.length;
+    const bw = Math.min(36, slot * 0.62);
+    const ticks = []; for (let v = 0; v <= max + 1e-9; v += step) ticks.push(v);
+    const order = ['paid', 'sent', 'draft', 'unbilled']; // bottom to top
+    const curYm = today().slice(0, 7);
+
+    const bars = byMonth.map((r, i) => {
+      const x = padL + slot * i + (slot - bw) / 2;
+      let base = 0;
+      const segs = order.filter((k) => r[k] > 0);
+      const rects = segs.map((k, j) => {
+        const y0 = y(base), y1 = y(base + r[k]);
+        base += r[k];
+        const top = j === segs.length - 1;
+        const h = Math.max(0, y0 - y1 - (j > 0 ? 2 : 0)); // 2px surface gap between segments
+        const yy = y1;
+        if (h <= 0) return '';
+        // Rounded top only on the top segment; square where it meets the baseline or another segment.
+        return top && h > 4
+          ? `<path d="M${x},${yy + h} V${yy + 4} Q${x},${yy} ${x + 4},${yy} H${x + bw - 4} Q${x + bw},${yy} ${x + bw},${yy + 4} V${yy + h} Z" fill="var(--s-${k})"/>`
+          : `<rect x="${x}" y="${yy}" width="${bw}" height="${h}" fill="var(--s-${k})"/>`;
+      }).join('');
+      const label = `${monthLong(r.ym)}: ${money(r.total)}${r.total ? ' (' + CATS.filter((c) => r[c.key]).map((c) => `${c.label} ${money(r[c.key])}`).join(', ') + ')' : ''}`;
+      return `<g class="col" data-i="${i}">
+        ${rects}
+        <rect class="hit" x="${padL + slot * i}" y="${padT}" width="${slot}" height="${plotH + padB}" fill="transparent" tabindex="0" role="img" aria-label="${esc(label)}"/>
+        <text x="${padL + slot * i + slot / 2}" y="${H - 8}" text-anchor="middle" class="ax${r.ym === curYm ? ' now' : ''}">${esc(slot < 34 ? monthShort(r.ym).slice(0, 1) : monthShort(r.ym).slice(0, 3))}</text>
+      </g>`;
+    }).join('');
+
+    wrap.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" class="chart" role="group" aria-label="Earnings by month, stacked by invoice status">
+      ${ticks.map((v) => `<line x1="${padL}" x2="${W - padR}" y1="${y(v)}" y2="${y(v)}" class="${v === 0 ? 'base' : 'grid'}"/>
+        <text x="${padL - 8}" y="${y(v) + 4}" text-anchor="end" class="ax">${moneyShort(v)}</text>`).join('')}
+      ${bars}
+    </svg>`;
+
+    const tip = tipFor(wrap);
+    const show = (g) => {
+      const r = byMonth[+g.dataset.i];
+      wrap.querySelectorAll('.col').forEach((c) => c.classList.toggle('dim', c !== g));
+      const rows = CATS.slice().reverse().filter((c) => r[c.key]).map((c) => ({ key: c.key, label: c.label, v: r[c.key] }));
+      tip.show(`<div class="tip-h">${esc(monthLong(r.ym))}</div>${rows.length ? tipRows(rows) : '<div class="muted">Nothing logged</div>'}
+        ${rows.length > 1 ? `<div class="tip-row tot"><span></span><span>Total</span><strong>${money(r.total)}</strong></div>` : ''}`,
+        padL + slot * (+g.dataset.i) + slot / 2, Math.min(y(r.total), padT + plotH - 10));
+    };
+    const clear = () => { tip.hide(); wrap.querySelectorAll('.col').forEach((c) => c.classList.remove('dim')); };
+    wrap.querySelectorAll('.col').forEach((g) => {
+      g.addEventListener('pointerenter', () => show(g));
+      g.querySelector('.hit').addEventListener('focus', () => show(g));
+      g.querySelector('.hit').addEventListener('blur', clear);
+    });
+    wrap.querySelector('svg').addEventListener('pointerleave', clear);
+  }
+
+  function drawPie(sums, total) {
+    const wrap = app.querySelector('#pie');
+    const S = 200, cx = S / 2, cy = S / 2, R = 92, r = 58;
+    const parts = CATS.filter((c) => sums[c.key] > 0);
+    let a0 = -Math.PI / 2;
+    const pt = (a, rad) => [cx + rad * Math.cos(a), cy + rad * Math.sin(a)];
+    const arcs = parts.map((c) => {
+      const frac = sums[c.key] / total;
+      const a1 = a0 + frac * Math.PI * 2;
+      let d;
+      if (frac >= 0.9999) {
+        d = `M${cx},${cy - R} A${R},${R} 0 1 1 ${cx - 0.01},${cy - R} Z M${cx},${cy - r} A${r},${r} 0 1 0 ${cx + 0.01},${cy - r} Z`;
+      } else {
+        const big = a1 - a0 > Math.PI ? 1 : 0;
+        const [x0, y0] = pt(a0, R), [x1, y1] = pt(a1, R), [x2, y2] = pt(a1, r), [x3, y3] = pt(a0, r);
+        d = `M${x0},${y0} A${R},${R} 0 ${big} 1 ${x1},${y1} L${x2},${y2} A${r},${r} 0 ${big} 0 ${x3},${y3} Z`;
+      }
+      const mid = (a0 + a1) / 2;
+      a0 = a1;
+      return { c, d, frac, mid };
+    });
+    wrap.innerHTML = `
+      <svg viewBox="0 0 ${S} ${S}" class="chart donut" role="group" aria-label="Share of the year's earnings by status">
+        ${total ? arcs.map((p) => `<path d="${p.d}" fill="var(--s-${p.c.key})" fill-rule="evenodd" class="slice" data-k="${p.c.key}" tabindex="0" role="img"
+          aria-label="${esc(p.c.label)}: ${esc(money(sums[p.c.key]))}, ${pct(p.frac)}"/>`).join('')
+          : `<circle cx="${cx}" cy="${cy}" r="${(R + r) / 2}" fill="none" stroke="var(--border)" stroke-width="${R - r}"/>`}
+        <text x="${cx}" y="${cy - 4}" text-anchor="middle" class="donut-v">${esc(moneyShort(total))}</text>
+        <text x="${cx}" y="${cy + 16}" text-anchor="middle" class="ax">this year</text>
+      </svg>
+      <ul class="pie-key">${CATS.map((c) => `<li><span class="sw" style="background:var(--s-${c.key})"></span><span>${c.label}</span>
+        <strong>${money(sums[c.key])}</strong><span class="muted">${total ? pct(sums[c.key] / total) : '–'}</span></li>`).join('')}</ul>`;
+    const tip = tipFor(wrap);
+    const svg = wrap.querySelector('svg');
+    const show = (el) => {
+      const k = el.dataset.k, p = arcs.find((x) => x.c.key === k);
+      wrap.querySelectorAll('.slice').forEach((x) => x.classList.toggle('dim', x !== el));
+      const box = svg.getBoundingClientRect(), scale = box.width / S, off = svg.offsetLeft;
+      const [px, py] = pt(p.mid, (R + r) / 2);
+      tip.show(`${tipRows([{ key: k, label: p.c.label, v: sums[k] }])}<div class="muted sm">${pct(p.frac)} of ${esc(money(total))}</div>`, off + px * scale, svg.offsetTop + py * scale);
+    };
+    const clear = () => { tip.hide(); wrap.querySelectorAll('.slice').forEach((x) => x.classList.remove('dim')); };
+    wrap.querySelectorAll('.slice').forEach((el) => {
+      el.addEventListener('pointerenter', () => show(el));
+      el.addEventListener('focus', () => show(el));
+      el.addEventListener('blur', clear);
+    });
+    svg.addEventListener('pointerleave', clear);
+  }
+
+  // Redraw the column chart to fit when the window is resized.
+  let resizeT, lastW = window.innerWidth;
+  window.addEventListener('resize', () => {
+    if (window.innerWidth === lastW) return; // phones fire resize when the address bar hides
+    lastW = window.innerWidth;
+    clearTimeout(resizeT);
+    resizeT = setTimeout(() => { if (document.body.dataset.view === 'dashboard') renderDashboard(); }, 150);
+  });
 
   // ---------- Settings ----------
 
-  function renderSettings() {
+  function renderSettings(section) {
     const s = state.settings;
     const field = (k, label, type = 'text', extra = '') =>
-      `<label>${label}<input name="${k}" type="${type}" value="${esc(s[k])}" ${extra}></label>`;
+      `<label>${label}<input name="${k}" type="${type}" value="${esc(/^tax[A-Z]/.test(k) && !num(s[k]) ? '' : s[k])}" ${extra}></label>`;
     const DAYS = { weekdays: 'Weekdays', weekends: 'Weekends & bank holidays', all: 'Every day' };
 
     app.innerHTML = `
+      ${practicesCard()}
       <form id="settings-form">
         <section class="card">
           <h3 style="margin-top:0">Your details</h3>
@@ -1433,6 +1772,18 @@
           </div>
         </section>
 
+        <section class="card" id="tax">
+          <h3 style="margin-top:0">Tax return</h3>
+          <p class="muted">Used on the Dashboard to work out how much of each invoice to put aside for your self assessment bill. Your salary is taxed through PAYE, so locum income is taxed at the rates above it.</p>
+          <div class="grid">
+            ${field('taxSalary', 'Yearly salary before tax (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="0"')}
+            ${field('taxExpenses', 'Yearly locum expenses (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="e.g. indemnity, GMC, BMA, travel"')}
+            ${field('taxExpected', 'Expected locum income this year (£, optional)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Leave empty to use what you log"')}
+            ${field('taxOverride', 'Fixed set-aside rate (%, optional)', 'number', 'inputmode="decimal" step="0.1" min="0" max="100" placeholder="Leave empty to estimate"')}
+          </div>
+          <p class="muted small-note">The estimate uses England, Wales and Northern Ireland income tax and Class 4 National Insurance (2024/25 to 2027/28 rates). Early in the year, an expected income gives a steadier rate. Scottish taxpayer, or your accountant gave you a figure? Set a fixed rate.</p>
+        </section>
+
         <div class="savebar">
           <button class="primary" type="submit">Save settings</button>
           <span class="muted" id="saved" role="status"></span>
@@ -1456,6 +1807,8 @@
       </div>`;
 
     const form = app.querySelector('#settings-form');
+    app.querySelectorAll('tr[data-client]').forEach((tr) => tr.onclick = () => go('#/clients/' + tr.dataset.client));
+    if (section) { const target = app.querySelector('#' + section); if (target) target.scrollIntoView(); }
     const bandsEl = app.querySelector('#bands');
     const sessEl = app.querySelector('#sessions');
     app.querySelector('#add-band').onclick = () => {
@@ -1474,7 +1827,8 @@
       e.preventDefault();
       const el = form.elements;
       ['name', 'gmc', 'email', 'phone', 'address', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
-      ['rate', 'paymentTerms', 'taxRate'].forEach((k) => { s[k] = num(el[k].value); });
+      ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected'].forEach((k) => { s[k] = num(el[k].value); });
+      s.taxOverride = hasVal(el.taxOverride.value.trim()) ? Math.min(100, Math.max(0, num(el.taxOverride.value))) : '';
       s.nextNumber = Math.max(1, Math.floor(num(el.nextNumber.value)));
       s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
       s.bands = [...bandsEl.querySelectorAll('.rowline')].map((r) => ({
