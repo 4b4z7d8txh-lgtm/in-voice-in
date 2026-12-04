@@ -1,4 +1,4 @@
-/* In-Voice-In: invoicing for locum GPs.
+/* Locum GP Invoice: invoicing for locum GPs.
  * Log sessions on a calendar, price them by time-of-day rate bands, invoice practices monthly.
  * Data is cached in the browser (localStorage). When the page is hosted as a Claude artifact,
  * it is also synced to private per-user cloud storage, so it follows you between devices. */
@@ -410,7 +410,7 @@
       t.appendChild(b);
     }
     region.appendChild(t);
-    timer = setTimeout(() => t.remove(), action ? 7000 : 3500);
+    timer = setTimeout(() => t.remove(), action ? 5000 : 3000);
   }
 
   // Remove an item from a list and offer Undo instead of asking "Are you sure?".
