@@ -359,10 +359,15 @@ tr.clickable:focus-visible { outline-offset: -2px; }
   background: color-mix(in srgb, var(--c) 16%, var(--card)); color: var(--text); border-left: 3px solid var(--c);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.chip.billed { opacity: .55; }
+.chip.billed { background: color-mix(in srgb, var(--ok) 14%, var(--card)); border-left-color: var(--ok); color: var(--muted); opacity: .7; }
+.chip.late { background: color-mix(in srgb, var(--danger) 16%, var(--card)); border-left-color: var(--danger); color: var(--danger); }
 .more { font-size: 11px; color: var(--muted); padding-left: 4px; }
 .cal-key { font-size: 13px; margin: 10px 0 0; }
-.cal-key .key-dot { display: none; }
+.cal-key { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.cal-key .key { display: inline-flex; align-items: center; gap: 6px; }
+.key-sw { width: 14px; height: 10px; border-radius: 2px; border-left: 3px solid; }
+.key-sw.billed { background: color-mix(in srgb, var(--ok) 14%, var(--card)); border-color: var(--ok); opacity: .7; }
+.key-sw.late { background: color-mix(in srgb, var(--danger) 16%, var(--card)); border-color: var(--danger); }
 
 .daypanel { padding: 16px; }
 .day-title { margin: 0 0 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

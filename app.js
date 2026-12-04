@@ -773,6 +773,9 @@
     const monthLabel = dateOf(calMonth + '-01').toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' });
     const shiftsOn = (d) => state.shifts.filter((sh) => sh.date === d).sort(byTime);
     const t = today();
+    // Status colours: invoiced = faded green; not invoiced from a past month = red (should have been invoiced).
+    const late = (sh) => unbilled(sh) && sh.date.slice(0, 7) < t.slice(0, 7);
+    const chipCls = (sh) => (shiftInvoice(sh) ? 'billed' : late(sh) ? 'late' : '');
     const setupLeft = onboardingSteps().some((st) => !st.done);
 
     app.innerHTML = `
@@ -793,17 +796,17 @@
               const dow = dateOf(d).getDay();
               const cls = ['day', d.slice(0, 7) !== calMonth ? 'out' : '', d === t ? 'today' : '', d === selDay ? 'sel' : '',
                 dow === 0 || dow === 6 || BANK_HOLIDAYS.has(d) ? 'wknd' : ''].filter(Boolean).join(' ');
-              const label = `${fmtDayLong(d)}${BANK_HOLIDAYS.has(d) ? ', bank holiday' : ''}${list.length ? `, ${list.length} session${list.length > 1 ? 's' : ''}, ${fmtHours(hrs)}` : ''}`;
+              const label = `${fmtDayLong(d)}${BANK_HOLIDAYS.has(d) ? ', bank holiday' : ''}${list.length ? `, ${list.length} session${list.length > 1 ? 's' : ''}, ${fmtHours(hrs)}` : ''}${list.some(late) ? ', not invoiced yet' : list.length && list.every((sh) => !unbilled(sh)) ? ', invoiced' : ''}`;
               return `<button class="${cls}" data-date="${d}" aria-label="${esc(label)}" aria-pressed="${d === selDay}">
                 <span class="dnum">${Number(d.slice(8))}</span>
                 <span class="chips">${list.slice(0, 3).map((sh) => {
                   const c = clientById(sh.clientId);
-                  return `<span class="chip ${shiftInvoice(sh) ? 'billed' : ''}" style="--c:${esc(c ? c.color : '#64748B')}">${esc(fmtHours(priceShift(sh).hours).replace(' h', 'h'))}<span class="nm"> ${esc(shortName(c))}</span></span>`;
+                  return `<span class="chip ${chipCls(sh)}" style="--c:${esc(c ? c.color : '#64748B')}">${esc(fmtHours(priceShift(sh).hours).replace(' h', 'h'))}<span class="nm"> ${esc(shortName(c))}</span></span>`;
                 }).join('')}${list.length > 3 ? `<span class="more">+${list.length - 3}</span>` : ''}</span>
               </button>`;
             }).join('')}
           </div>
-          <p class="cal-key muted"><span class="key-dot"></span> Invoiced sessions are faded. Weekends and bank holidays are shaded.</p>
+          <p class="cal-key muted"><span class="key"><span class="key-sw billed"></span>Invoiced</span><span class="key"><span class="key-sw late"></span>Not invoiced, past month</span><span class="key">Weekends and bank holidays are shaded.</span></p>
         </section>
         <section class="card daypanel" id="daypanel" aria-live="polite"></section>
       </div>
