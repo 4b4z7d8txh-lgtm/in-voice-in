@@ -193,7 +193,58 @@
 
   function save() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage unavailable */ }
+    backup.changed();
+    backupNudge();
     cloud.schedule();
+  }
+
+  // ---------- Backup reminder (this device only) ----------
+  // A web app can't write to a folder on its own, so it reminds you instead: one tap opens the
+  // share sheet (Save to Files on iPhone). Kept apart from the app data, so it isn't in backups.
+
+  const BACKUP_KEY = 'in-voice-in:backup';
+  const DAY_MS = 86400000;
+  const backup = {
+    meta: (() => {
+      try { return Object.assign({ every: 7 }, JSON.parse(localStorage.getItem(BACKUP_KEY)) || {}); } catch (e) { return { every: 7 }; }
+    })(),
+    // meta: { every: days between reminders (0 = off), lastAt: ms, changedAt: ms, invoicesAt: invoice count at last backup, snoozeUntil: ms }
+    store() { try { localStorage.setItem(BACKUP_KEY, JSON.stringify(this.meta)); } catch (e) { /* storage unavailable */ } },
+    changed() { this.meta.changedAt = Date.now(); this.store(); },
+    done() { this.meta.lastAt = Date.now(); this.meta.invoicesAt = state.invoices.length; delete this.meta.snoozeUntil; this.store(); },
+    snooze() { this.meta.snoozeUntil = Date.now() + DAY_MS; this.store(); },
+    hasData: () => state.shifts.length > 0 || state.invoices.length > 0,
+    due() {
+      const m = this.meta, now = Date.now();
+      if (HOSTED || !m.every || !this.hasData()) return false;    // hosted copies sync to the cloud already
+      if (m.snoozeUntil && now < m.snoozeUntil) return false;
+      if (!m.lastAt) return true;                                  // never backed up on this device
+      if (m.changedAt && m.changedAt <= m.lastAt) return false;    // nothing new since the last backup
+      return now - m.lastAt >= m.every * DAY_MS || state.invoices.length > (m.invoicesAt || 0);
+    },
+    async run() {
+      const ok = await saveFile(`locum-gp-invoice-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
+      if (ok) { this.done(); toast('Backup saved'); }
+      return ok;
+    },
+    lastText() {
+      if (!this.meta.lastAt) return 'Not backed up yet on this device.';
+      const days = Math.floor((Date.now() - this.meta.lastAt) / DAY_MS);
+      return 'Last backup: ' + (days === 0 ? 'today' : days === 1 ? 'yesterday' : days + ' days ago') + '.';
+    },
+  };
+
+  function backupNudge() {
+    const el = document.getElementById('backup-nudge');
+    if (!el) return;
+    const view = document.body.dataset.view;
+    if (!backup.due() || view === 'editor' || view === 'preview') { el.hidden = true; el.innerHTML = ''; return; }
+    el.hidden = false;
+    el.innerHTML = `
+      <div class="nudge-text"><strong>Time to back up</strong><span>${backup.meta.lastAt ? esc(backup.lastText()) : `Your data is only on this ${TOUCH ? 'phone' : 'device'}.`} ${TOUCH ? 'Save a copy to Files.' : 'Download a copy.'}</span></div>
+      <div class="nudge-actions"><button class="link" id="nudge-later">Later</button><button class="primary small" id="nudge-go">Back up now</button></div>`;
+    el.querySelector('#nudge-later').onclick = () => { backup.snooze(); backupNudge(); };
+    el.querySelector('#nudge-go').onclick = async () => { if (await backup.run()) backupNudge(); };
   }
 
   // ---------- Cloud sync (hosted only) ----------
@@ -672,6 +723,7 @@
     });
     document.body.dataset.view = view === 'invoice' ? (parts[2] === 'edit' ? 'editor' : 'preview') : view;
     window.scrollTo(0, 0);
+    backupNudge();
     if (view === 'invoice' && parts[1]) {
       const inv = invoiceById(parts[1]);
       if (!inv) return go('#/invoices');
@@ -1385,7 +1437,14 @@
       </form>
       <div class="card">
         <h3 style="margin-top:0">Your data</h3>
-        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it.' : 'Everything is stored on this device only.'} Export a backup now and then to keep your own copy.</p>
+        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it. Export a backup now and then to keep your own copy.' : 'Everything is stored on this device only. Back up to keep your own copy: on iPhone, choose <strong>Save to Files</strong> and pick your folder.'}</p>
+        ${HOSTED ? '' : `<div class="row backup-row">
+          <label>Remind me to back up<select id="backup-every">
+            ${[[7, 'Every week'], [14, 'Every 2 weeks'], [30, 'Every month'], [0, 'Never']].map(([v, t]) => `<option value="${v}"${backup.meta.every === v ? ' selected' : ''}>${t}</option>`).join('')}
+          </select></label>
+          <span class="muted" id="backup-last">${esc(backup.lastText())}</span>
+        </div>
+        <p class="muted small-note">You’re also reminded after creating an invoice.</p>`}
         <div class="row">
           <button id="export">Export backup</button>
           <label class="btn" style="flex-direction:row;color:var(--text)">Import backup<input type="file" id="import" accept="application/json" hidden></label>
@@ -1430,8 +1489,15 @@
       toast('Settings saved');
     };
 
-    app.querySelector('#export').onclick = () =>
-      saveFile(`invoices-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
+    app.querySelector('#export').onclick = async () => {
+      if (await backup.run()) {
+        const last = app.querySelector('#backup-last');
+        if (last) last.textContent = backup.lastText();
+        backupNudge();
+      }
+    };
+    const every = app.querySelector('#backup-every');
+    if (every) every.onchange = () => { backup.meta.every = num(every.value); backup.store(); backupNudge(); };
     app.querySelector('#import').onchange = async (e) => {
       const file = e.target.files[0];
       if (!file) return;
