@@ -1,6 +1,6 @@
 {
-  "name": "In-Voice-In",
-  "short_name": "Invoices",
+  "name": "Locum GP Invoice",
+  "short_name": "Locum Invoice",
   "description": "Log locum GP sessions and invoice practices.",
   "start_url": "./",
   "scope": "./",

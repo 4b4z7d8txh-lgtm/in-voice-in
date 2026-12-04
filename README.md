@@ -1,4 +1,4 @@
-# in-voice-in
+# Locum GP Invoice
 
 Invoicing for locum GPs: log sessions on a calendar, price them by time-of-day rates, and invoice each practice monthly. A small, self-contained app. It is plain HTML, CSS and JavaScript: there are no dependencies and no build step.
 
