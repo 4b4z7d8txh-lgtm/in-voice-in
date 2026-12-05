@@ -152,7 +152,7 @@
       bankName: '', accountName: '', sortCode: '', accountNumber: '',
       payment: '',           // other payment details (IBAN, building society roll no. …)
       currency: 'GBP', taxRate: 0, paymentTerms: 30,
-      prefix: 'INV-', nextNumber: 1,
+      prefix: 'INV-',
       notes: 'Thank you.',
       rate: 90,              // standard hourly rate: any time no band covers
       bands: defaultBands(), // time-of-day / weekend rates, first match wins
@@ -694,12 +694,22 @@
   const clientById = (id) => state.clients.find((c) => c.id === id);
   const invoiceById = (id) => state.invoices.find((i) => i.id === id);
 
+  // Invoice numbers look like INV-2026-12-001: prefix, year and month of issue, then a
+  // three-digit count that starts again at 001 each month.
+  function nextInvoiceNumber(issue) {
+    const head = (state.settings.prefix || 'INV-') + issue.slice(0, 7) + '-';
+    const used = state.invoices
+      .filter((i) => (i.number || '').startsWith(head))
+      .map((i) => parseInt(i.number.slice(head.length), 10) || 0);
+    return head + String(Math.max(0, ...used) + 1).padStart(3, '0');
+  }
+
   function newInvoice() {
     const s = state.settings;
     const issue = today();
     const inv = {
       id: uid(),
-      number: s.prefix + String(s.nextNumber).padStart(4, '0'),
+      number: nextInvoiceNumber(issue),
       clientId: state.clients[0] ? state.clients[0].id : '',
       issueDate: issue,
       dueDate: addDays(issue, num(s.paymentTerms)),
@@ -710,7 +720,6 @@
       discount: 0,
       notes: s.notes,
     };
-    s.nextNumber = num(s.nextNumber) + 1;
     state.invoices.unshift(inv);
     save();
     return inv;
@@ -1817,7 +1826,6 @@
           <div class="grid">
             ${field('paymentTerms', 'Payment terms (days)', 'number', 'inputmode="numeric" min="0"')}
             ${field('prefix', 'Invoice number prefix')}
-            ${field('nextNumber', 'Next invoice number', 'number', 'inputmode="numeric" min="1"')}
             ${field('taxId', 'VAT number (only if registered)')}
             ${field('taxRate', 'VAT rate (%), 0 if not charged', 'number', 'inputmode="decimal" step="0.01" min="0"')}
             ${field('currency', 'Currency', 'text', 'maxlength="3" list="currencies" autocapitalize="characters"')}
@@ -1889,7 +1897,6 @@
       ['name', 'gmc', 'email', 'phone', 'address', 'bankName', 'accountName', 'sortCode', 'accountNumber', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
       ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected'].forEach((k) => { s[k] = num(el[k].value); });
       s.taxOverride = hasVal(el.taxOverride.value.trim()) ? Math.min(100, Math.max(0, num(el.taxOverride.value))) : '';
-      s.nextNumber = Math.max(1, Math.floor(num(el.nextNumber.value)));
       s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
       s.sortCode = fmtSortCode(s.sortCode);
       s.accountNumber = s.accountNumber.replace(/\D/g, '');
