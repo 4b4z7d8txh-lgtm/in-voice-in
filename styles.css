@@ -519,3 +519,22 @@ h4.sub { margin: 24px 0 4px; font-size: 15px; }
 .scroll-x { overflow-x: auto; }
 .scroll-x table { min-width: 560px; }
 #tax, #practices { scroll-margin-top: 90px; }
+
+/* NHS pension */
+.pension-intro p { max-width: 62ch; }
+.note-box.warn { background: var(--badge-over); color: var(--badge-over-t); }
+.note-box a { color: inherit; font-weight: 600; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .02em; }
+.forma { padding: 14px 0; border-top: 1px solid var(--border); }
+.forma:first-of-type { border-top: none; padding-top: 4px; }
+.forma-head { gap: 8px; flex-wrap: wrap; }
+.forma-dates { margin: 6px 0 10px; }
+.boxes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0 0 10px; }
+.boxes div { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.boxes dt { font-size: 13px; color: var(--muted); font-weight: 600; }
+.boxes dd { margin: 2px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.forma-actions { gap: 16px; flex-wrap: wrap; align-items: center; }
+.formb-lines { margin-top: 12px; }
+.er-note { display: block; font-size: 12px; font-weight: 400; }
+@media (max-width: 640px) { .boxes { grid-template-columns: 1fr; } }
+.badge.plain { text-transform: none; }

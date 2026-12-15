@@ -55,12 +55,32 @@
     }
   }
 
+  // NHS Pension Scheme, freelance GP locum (England & Wales), from the NHS Pensions GP locum
+  // Forms A and B. Pensionable pay is 90% of the fee; the practice adds the employer contribution
+  // (14.38% of pensionable pay, including the 0.08% levy) to the fee, and the locum forwards it to
+  // NHS England/PCSE (or the LHB) with their own tiered employee contribution.
+  const PENSION = {
+    share: 0.9,
+    employer: 0.1438,
+    // Tiered employee rates by annualised pensionable pay (bands from 1 April 2025, last
+    // published on Form B; the 2026/27 rates are unchanged).
+    tiers: [[13259, 5.2], [27797, 6.5], [33868, 8.3], [50845, 9.8], [65190, 10.7], [Infinity, 12.5]],
+  };
+  const tierFor = (annual) => PENSION.tiers.find(([upTo]) => Math.floor(annual) <= upTo)[1];
+
+  // Form A boxes 1–3 from an invoice's fee (excluding VAT and the employer contribution itself).
+  function pensionBoxes(fee) {
+    const pay = round2(fee * PENSION.share);
+    return { fee: round2(fee), pay, employer: round2(pay * PENSION.employer) };
+  }
+
   function totals(inv) {
     const subtotal = round2(inv.items.reduce((s, it) => s + num(it.qty) * num(it.price), 0));
     const discount = round2(Math.min(num(inv.discount), subtotal));
     const taxable = subtotal - discount;
     const tax = round2(taxable * num(inv.taxRate) / 100);
-    return { subtotal, discount, tax, total: round2(taxable + tax) };
+    const employer = inv.pension ? pensionBoxes(taxable).employer : 0;
+    return { subtotal, discount, tax, employer, total: round2(taxable + tax + employer) };
   }
 
   function statusOf(inv) {
@@ -162,6 +182,11 @@
       taxExpenses: 0,        // yearly allowable locum expenses (indemnity, GMC, BMA, travel…)
       taxExpected: 0,        // expected locum income this tax year (optional: sets the rate early in the year)
       taxOverride: '',       // fixed % to set aside instead of the estimate (e.g. Scottish taxpayers)
+      pensionOn: false,      // pension locum income in the NHS Pension Scheme (Forms A and B)
+      niNumber: '', pensionEa: '', pensionRef: '', dob: '',
+      pensionTier: '',       // employee tier %, '' = work it out from annualised pay
+      pensionOtherPay: 0,    // other GP pensionable pay this year (e.g. salaried post)
+      pensionOtherDays: 0,   // days of pensionable service in that post this year
     },
     clients: [],   // GP practices
     invoices: [],
@@ -660,11 +685,15 @@
     // Totals
     if (y > H - 50) { pdf.addPage(); y = 22; }
     y += 2;
-    const tx = R - 70;
+    const tx = R - (t.employer ? 92 : 70);
     const row = (label, value, bold) => { text(label, tx, y, { bold }); text(value, R, y, { bold, align: 'right' }); y += 6; };
     row('Subtotal', m(t.subtotal));
     if (t.discount) row('Discount', '-' + m(t.discount));
     if (num(inv.taxRate)) row('VAT (' + num(inv.taxRate) + '%)', m(t.tax));
+    if (t.employer) {
+      text('NHS pension employer contribution', tx, y); text(m(t.employer), R, y, { align: 'right' }); y += 4.2;
+      text('14.38% of pensionable pay (90% of fee)', tx, y, { size: 8, color: muted }); y += 6;
+    }
     pdf.setDrawColor(...ink); pdf.setLineWidth(0.6); pdf.line(tx, y - 3, R, y - 3); pdf.setLineWidth(0.2);
     y += 2.5;
     text('Total due', tx, y, { bold: true, size: 12 }); text(m(t.total), R, y, { bold: true, size: 12, align: 'right' });
@@ -693,6 +722,11 @@
 
   const clientById = (id) => state.clients.find((c) => c.id === id);
   const invoiceById = (id) => state.invoices.find((i) => i.id === id);
+  // Pension this practice's work? (Your setting, and the practice isn't excluded.)
+  const pensionApplies = (clientId) => {
+    const c = clientById(clientId);
+    return !!(state.settings.pensionOn && c && c.pensionable !== false);
+  };
 
   // Invoice numbers look like INV-2026-12-001: prefix, year and month of issue, then a
   // three-digit count that starts again at 001 each month.
@@ -720,6 +754,7 @@
       discount: 0,
       notes: s.notes,
     };
+    inv.pension = pensionApplies(inv.clientId);
     state.invoices.unshift(inv);
     save();
     return inv;
@@ -740,6 +775,7 @@
     const list = shifts.slice().sort(byTime);
     const inv = newInvoice();
     inv.clientId = clientId;
+    inv.pension = pensionApplies(clientId);
     inv.items = [];
     list.forEach((sh) => {
       const pr = priceShift(sh);
@@ -785,6 +821,7 @@
     if (view === 'clients') return renderClients(parts[1]);
     if (view === 'settings') return renderSettings(parts[1]);
     if (view === 'dashboard') return renderDashboard();
+    if (view === 'pension') return renderPension(parts[1]);
     if (view === 'invoices') return renderInvoices();
     return renderCalendar();
   }
@@ -1130,6 +1167,7 @@
               ${['draft', 'sent', 'paid'].map((s) => `<option ${s === inv.status ? 'selected' : ''}>${s}</option>`).join('')}
             </select>
           </label>
+          <label>Paid on<input type="date" data-f="paidDate" value="${esc(inv.paidDate || '')}"></label>
         </div>
         ${state.clients.length ? '' : '<p class="muted">Tip: add practices in <a href="#" data-go="#/settings">Settings</a> first.</p>'}
       </div>
@@ -1145,6 +1183,7 @@
           <div class="grid" style="flex:1; max-width:360px">
             <label>Discount (amount)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="discount" value="${esc(inv.discount)}"></label>
             <label>VAT rate (%)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="taxRate" value="${esc(inv.taxRate)}"></label>
+            <label class="check"><input type="checkbox" id="inv-pension" ${inv.pension ? 'checked' : ''}> Pension this work: add the NHS employer contribution (14.38% of 90% of the fee)</label>
           </div>
           <div class="totals" id="totals"></div>
         </div>
@@ -1167,6 +1206,7 @@
         <div><span>Subtotal</span><span>${money(t.subtotal, inv.currency)}</span></div>
         ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
         ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
+        ${t.employer ? `<div><span>NHS pension employer contribution</span><span>${money(t.employer, inv.currency)}</span></div>` : ''}
         <div class="grand"><span>Total</span><span>${money(t.total, inv.currency)}</span></div>`;
       app.querySelector('#bar-total').textContent = money(t.total, inv.currency);
       itemsEl.querySelectorAll('tr').forEach((tr, i) => {
@@ -1212,10 +1252,14 @@
         if (f === 'currency') v = v.toUpperCase();
         inv[f] = v;
         if (f === 'issueDate' && v) inv.dueDate = app.querySelector('[data-f=dueDate]').value = addDays(v, num(state.settings.paymentTerms));
+        if (f === 'status' && v === 'paid' && !inv.paidDate) inv.paidDate = app.querySelector('[data-f=paidDate]').value = today();
+        if (f === 'paidDate' && v && inv.status !== 'paid') inv.status = app.querySelector('[data-f=status]').value = 'paid';
+        if (f === 'clientId') inv.pension = app.querySelector('#inv-pension').checked = pensionApplies(v);
         save(); drawTotals();
       });
     });
 
+    app.querySelector('#inv-pension').onchange = (e) => { inv.pension = e.target.checked; save(); drawTotals(); };
     app.querySelector('#add-item').onclick = () => {
       inv.items.push({ description: '', qty: 1, price: 0 });
       save(); drawItems();
@@ -1243,6 +1287,7 @@
         <div class="row actions">
           <span class="badge ${st}">${st}</span>
           ${inv.status !== 'paid' ? `<button id="mark">${inv.status === 'draft' ? icon('send') + 'Mark as sent' : icon('check') + 'Mark as paid'}</button>` : ''}
+          ${inv.pension ? `<button id="forma">${icon('download')}<span>Form A</span></button>` : ''}
           <button id="duplicate">${icon('copy')}Duplicate</button>
           <button id="edit">${icon('edit')}Edit</button>
           <button class="primary" id="print">${icon('download')}<span>${!HOSTED && TOUCH && navigator.canShare ? 'Share PDF' : 'Download PDF'}</span></button>
@@ -1293,6 +1338,7 @@
           <div><span>Subtotal</span><span>${money(t.subtotal, inv.currency)}</span></div>
           ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
           ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
+          ${t.employer ? `<div><span>NHS pension employer contribution<small class="muted er-note">14.38% of pensionable pay (90% of fee)</small></span><span>${money(t.employer, inv.currency)}</span></div>` : ''}
           <div class="grand"><span>Total due</span><span>${money(t.total, inv.currency)}</span></div>
         </div>
         ${hasPayment(s) || s.payment ? `<div class="notes pay"><h4>Payment details</h4>
@@ -1325,11 +1371,13 @@
         btn.querySelector('span').textContent = label;
       }
     };
+    const fa = app.querySelector('#forma');
+    if (fa) fa.onclick = () => downloadPdf(fa, () => formAPdf(formA(inv)), `Form-A-${inv.number}.pdf`);
     app.querySelector('#duplicate').onclick = () => {
       const copy = newInvoice();
       Object.assign(copy, {
         clientId: inv.clientId, currency: inv.currency, taxRate: inv.taxRate,
-        discount: inv.discount, notes: inv.notes,
+        discount: inv.discount, notes: inv.notes, pension: !!inv.pension,
         items: inv.items.map((it) => { const x = Object.assign({}, it); delete x.shiftId; return x; }),
       });
       save(); go('#/invoice/' + copy.id + '/edit');
@@ -1386,6 +1434,14 @@
           <label>Phone<input name="phone" type="tel" value="${esc(editing.phone)}"></label>
           <label style="grid-column:1/-1">Address<textarea name="address">${esc(editing.address)}</textarea></label>
           <fieldset class="rates-box" style="grid-column:1/-1">
+            <legend>NHS pension</legend>
+            <label class="check"><input type="checkbox" name="pensionable" ${editing.pensionable !== false ? 'checked' : ''}> Pension work at this practice${st.pensionOn ? '' : ' <span class="muted">(once NHS pension is on in Settings)</span>'}</label>
+            <div class="grid">
+              <label>Practice ODS code<input name="odsCode" value="${esc(editing.odsCode || '')}" autocomplete="off" autocapitalize="characters" placeholder="e.g. A12345"></label>
+              <label>NHS Pension Scheme EA code<input name="eaCode" value="${esc(editing.eaCode || '')}" autocomplete="off" autocapitalize="characters" placeholder="If known"></label>
+            </div>
+          </fieldset>
+          <fieldset class="rates-box" style="grid-column:1/-1">
             <legend>Rates</legend>
             <label class="check"><input type="checkbox" name="customRates" ${editing.customRates ? 'checked' : ''}> This practice pays different rates</label>
             <div class="rate-grid" ${editing.customRates ? '' : 'hidden'}>
@@ -1415,6 +1471,7 @@
       const data = {
         name: el['name'].value.trim(), contact: el.contact.value.trim(), email: el.email.value.trim(),
         phone: el.phone.value.trim(), address: el.address.value.trim(), customRates: el.customRates.checked,
+        pensionable: el.pensionable.checked, odsCode: el.odsCode.value.trim().toUpperCase(), eaCode: el.eaCode.value.trim().toUpperCase(),
         rates: { standard: hasVal(el.r_standard.value) ? num(el.r_standard.value) : '', bands },
       };
       if (editing.id) Object.assign(editing, data);
@@ -1765,12 +1822,355 @@
     resizeT = setTimeout(() => { if (document.body.dataset.view === 'dashboard') renderDashboard(); }, 150);
   });
 
+  // ---------- NHS pension: GP locum Forms A and B ----------
+  // One Form A per pensionable invoice (the practice validates Part 2); one Form B per month,
+  // listing every Form A for work done that month, with the employee and employer contributions.
+
+  const fmtSlash = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '');
+  const MON = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+  // Dates worked as From–To periods: consecutive days join up; any break starts a new period.
+  function periodsOf(dates) {
+    const out = [];
+    [...new Set(dates)].sort().forEach((d) => {
+      const last = out[out.length - 1];
+      if (last && addDays(last.to, 1) === d) last.to = d;
+      else out.push({ from: d, to: d });
+    });
+    return out;
+  }
+  const periodDays = (p) => Math.round((dateOf(p.to) - dateOf(p.from)) / DAY_MS) + 1;
+
+  function formA(inv) {
+    const t = totals(inv);
+    const dates = state.shifts.filter((sh) => sh.invoiceId === inv.id).map((sh) => sh.date);
+    const periods = dates.length ? periodsOf(dates)
+      : [{ from: (inv.period && inv.period.from) || inv.issueDate, to: (inv.period && inv.period.to) || inv.issueDate }];
+    const last = periods[periods.length - 1].to;
+    return Object.assign(pensionBoxes(t.subtotal - t.discount), {
+      inv, client: clientById(inv.clientId), periods, last,
+      month: periods[0].from.slice(0, 7),
+      deadline: addDays(last, 70), // the 10-week rule
+      paidOn: inv.status === 'paid' ? inv.paidDate || '' : '',
+    });
+  }
+  const pensionForms = () => state.invoices.filter((inv) => inv.pension).map(formA).filter((f) => f.fee > 0);
+
+  // Form B lists each period separately; the fee is split by what the sessions in each period earned.
+  function formBLines(f) {
+    const shifts = state.shifts.filter((sh) => sh.invoiceId === f.inv.id);
+    const raw = f.periods.map((p) => shifts.filter((sh) => sh.date >= p.from && sh.date <= p.to).reduce((a, sh) => a + priceShift(sh).amount, 0));
+    const sum = raw.reduce((a, x) => a + x, 0);
+    let payLeft = f.pay, erLeft = f.employer;
+    return f.periods.map((p, i) => {
+      const share = sum ? raw[i] / sum : 1 / f.periods.length;
+      const end = i === f.periods.length - 1;
+      const pay = end ? round2(payLeft) : round2(f.pay * share);
+      const employer = end ? round2(erLeft) : round2(f.employer * share);
+      payLeft -= pay; erLeft -= employer;
+      return { f, from: p.from, to: p.to, pay, employer };
+    });
+  }
+
+  // Annualised pay sets the tier: all GP pensionable pay ÷ days of pensionable service × 365.
+  function pensionYear(y) {
+    const s = state.settings;
+    const forms = pensionForms().filter((f) => taxYearOf(f.month + '-01') === y);
+    const days = new Set();
+    forms.forEach((f) => f.periods.forEach((p) => { for (let d = p.from; d <= p.to; d = addDays(d, 1)) days.add(d); }));
+    const pay = round2(forms.reduce((a, f) => a + f.pay, 0));
+    const otherPay = Math.max(0, num(s.pensionOtherPay));
+    const otherDays = Math.max(0, num(s.pensionOtherDays));
+    const service = Math.min(365, otherDays >= 365 ? 365 : otherDays + days.size);
+    const annual = service ? Math.floor(round2((pay + otherPay) / service * 365)) : 0;
+    const auto = tierFor(annual);
+    const tier = hasVal(s.pensionTier) ? num(s.pensionTier) : auto;
+    return { forms, pay, employer: round2(forms.reduce((a, f) => a + f.employer, 0)), locumDays: days.size,
+      otherPay, otherDays, service, annual, auto, tier, chosen: hasVal(s.pensionTier) };
+  }
+
+  function formBData(ym) {
+    const yr = pensionYear(taxYearOf(ym + '-01'));
+    const forms = yr.forms.filter((f) => f.month === ym).sort((a, b) => a.periods[0].from.localeCompare(b.periods[0].from));
+    const lines = forms.flatMap(formBLines);
+    const a = round2(lines.reduce((x, l) => x + l.pay, 0));
+    const h = round2(lines.reduce((x, l) => x + l.employer, 0));
+    const b = round2(a * yr.tier / 100);
+    const j = round2(yr.forms.filter((f) => f.month <= ym).reduce((x, f) => x + f.pay, 0));
+    const lastDay = forms.reduce((m, f) => (f.last > m ? f.last : m), ym + '-01');
+    const ref = (state.settings.pensionRef || '').replace(/\s/g, '');
+    const upr = `${ref || '########'}LOC${MON[+lastDay.slice(5, 7) - 1]}${lastDay.slice(0, 4)}`;
+    const paidDates = forms.map((f) => f.paidOn).filter(Boolean).sort();
+    // Contributions are due by the 7th of the month after you're paid.
+    const payBy = forms.length && paidDates.length === forms.length
+      ? shiftMonth(paidDates[paidDates.length - 1].slice(0, 7), 1) + '-07' : '';
+    return { yr, forms, lines, a, b, h, g: b, i: round2(b + h), j, upr, payBy };
+  }
+
+  const tyRange = (y) => `1 April ${y} to 31 March ${y + 1}`;
+  const missingPensionDetails = () => {
+    const s = state.settings;
+    return [['name', 'your name'], ['niNumber', 'NI number'], ['pensionEa', 'PCSE/LHB EA code'], ['pensionRef', 'NHS Pensions membership number (for the payment reference)']]
+      .filter(([k]) => !String(s[k] || '').trim()).map(([, label]) => label);
+  };
+
+  // A plain, readable summary PDF of the values the forms ask for (not the official form itself).
+  async function pensionPdf(title, subtitle, sections) {
+    const JsPDF = await loadPdfLib();
+    const pdf = new JsPDF({ unit: 'mm', format: 'a4' });
+    const W = pdf.internal.pageSize.getWidth(), H = pdf.internal.pageSize.getHeight();
+    const M = 18, R = W - M;
+    const ink = [29, 35, 48], muted = [107, 114, 128], rule = [227, 230, 235];
+    const text = (str, x, yy, o = {}) => {
+      pdf.setFont('helvetica', o.bold ? 'bold' : 'normal');
+      pdf.setFontSize(o.size || 10);
+      pdf.setTextColor(...(o.color || ink));
+      pdf.text(pdfText(str), x, yy, { align: o.align || 'left' });
+    };
+    const wrap = (str, width, size) => { pdf.setFontSize(size || 10); return pdf.splitTextToSize(pdfText(str), width); };
+    let y = 24;
+    const need = (h) => { if (y + h > H - 16) { pdf.addPage(); y = 22; } };
+
+    text(title, M, y, { bold: true, size: 18 }); y += 7;
+    wrap(subtitle, R - M, 9).forEach((l) => { text(l, M, y, { size: 9, color: muted }); y += 4.2; });
+    y += 6;
+
+    sections.forEach((sec) => {
+      need(16);
+      text(sec.title.toUpperCase(), M, y, { size: 8, bold: true, color: muted });
+      y += 2.5; pdf.setDrawColor(...rule); pdf.line(M, y, R, y); y += 6;
+      (sec.rows || []).forEach(([label, value, box]) => {
+        const ls = wrap(label, R - M - 52);
+        need(ls.length * 4.6 + 2);
+        ls.forEach((l, k) => text(l, M, y + k * 4.6));
+        if (box) text(box, R - 46, y, { size: 8, color: muted, align: 'right' });
+        text(value || '-', R, y, { bold: true, align: 'right' });
+        y += ls.length * 4.6 + 2;
+      });
+      if (sec.table) {
+        const { cols, rows } = sec.table;
+        const total = cols.reduce((a, c) => a + c.w, 0);
+        let x = M;
+        const xs = cols.map((c) => { const at = c.align === 'right' ? x + (c.w / total) * (R - M) : x; x += (c.w / total) * (R - M); return at; });
+        const head = () => {
+          cols.forEach((c, k) => text(c.h, xs[k], y, { size: 7.5, bold: true, color: muted, align: c.align }));
+          y += 2.5; pdf.line(M, y, R, y); y += 5;
+        };
+        head();
+        rows.forEach((r) => {
+          if (y + 6 > H - 16) { pdf.addPage(); y = 22; head(); }
+          r.forEach((v, k) => text(v, xs[k], y, { size: 9, align: cols[k].align, bold: cols[k].bold }));
+          y += 6;
+        });
+        if (!rows.length) { text('None', M, y, { color: muted }); y += 6; }
+      }
+      if (sec.note) wrap(sec.note, R - M, 9).forEach((l) => { need(5); text(l, M, y, { size: 9, color: muted }); y += 4.4; });
+      y += 6;
+    });
+    return pdf.output('blob');
+  }
+
+  function formAPdf(f) {
+    const s = state.settings, c = f.client || {};
+    const y = taxYearOf(f.month + '-01');
+    const m = (n) => pdfText(money(n, 'GBP'));
+    return pensionPdf('GP locum Form A details', `NHS Pension Scheme, ${tyRange(y)} · Invoice ${f.inv.number} · Prepared ${fmtSlash(today())}`, [
+      { title: 'Part 1: GP locum', rows: [
+        ['Your name', s.name], ['NI number', s.niNumber], ['PCSE or LHB EA code', s.pensionEa],
+        ['GMC registration number', s.gmc], ['Practice ODS code', c.odsCode],
+      ] },
+      { title: 'Dates worked', table: {
+        cols: [{ h: 'FROM', w: 1 }, { h: 'TO', w: 1 }, { h: 'DAYS', w: 0.6, align: 'right' }],
+        rows: f.periods.map((p) => [fmtSlash(p.from), fmtSlash(p.to), String(periodDays(p))]),
+      } },
+      { title: 'Part 2: for the practice to validate', rows: [
+        ['GP locum’s basic fee (excluding employer contributions)', m(f.fee), 'Box 1'],
+        ['GP locum’s pensionable pay (90% of box 1)', m(f.pay), 'Box 2'],
+        ['NHS Pension Scheme employer contributions (14.38% of box 2)', m(f.employer), 'Box 3'],
+        ['Work done for', c.name], ['NHS Pension Scheme EA code', c.eaCode],
+        ['Practice address', (c.address || '').replace(/\s*\n\s*/g, ', ')],
+      ] },
+      { title: 'Deadlines', note: `Submit by ${fmtSlash(f.deadline)}: NHS Pensions rejects locum work that ended more than 10 weeks ago. Pay the employee and employer contributions to NHS England/PCSE (or your LHB) by the 7th of the month after you are paid. In England, submit on PCSE Online; the practice approves Part 2 there. This is a summary of the values to enter, prepared with Locum GP Invoice. It is not the official NHS Pensions form.` },
+    ]);
+  }
+
+  function formBPdf(ym) {
+    const s = state.settings, d = formBData(ym), y = taxYearOf(ym + '-01');
+    const m = (n) => pdfText(money(n, 'GBP'));
+    return pensionPdf('GP locum Form B details', `NHS Pension Scheme, ${tyRange(y)} · ${monthLong(ym)} · Prepared ${fmtSlash(today())}`, [
+      { title: 'Personal details', rows: [
+        ['Unique payment reference (UPR)', d.upr], ['Name', s.name], ['Date of birth', fmtSlash(s.dob)],
+        ['NI number', s.niNumber], ['PCSE/LHB EA code', s.pensionEa], ['GMC number', s.gmc],
+        ['Home address', (s.address || '').replace(/\s*\n\s*/g, ', ')], ['Email address', s.email],
+        ['Month and year this form refers to', monthLong(ym)],
+      ] },
+      { title: `Part 1: tiered contribution rate ${d.yr.tier}%`, table: {
+        cols: [{ h: 'EA CODE', w: 0.8 }, { h: 'PRACTICE', w: 1.9 }, { h: 'FIRST DAY', w: 1 }, { h: 'LAST DAY', w: 1 }, { h: 'PAY RECEIVED', w: 1.1 },
+          { h: 'PENSIONABLE PAY', w: 1.25, align: 'right' }, { h: 'EMPLOYER', w: 1, align: 'right' }],
+        rows: d.lines.map((l) => [(l.f.client && l.f.client.eaCode) || '', pdfText((l.f.client && l.f.client.name) || '').slice(0, 26),
+          fmtSlash(l.from), fmtSlash(l.to), fmtSlash(l.f.paidOn), m(l.pay), m(l.employer)]),
+      } },
+      { title: 'Part 2', rows: [
+        ['Total pensionable pay (box 2 of each Form A)', m(d.a), 'a'],
+        [`Employee contributions (a × ${d.yr.tier}%)`, m(d.b), 'b'],
+        ['Grand total of employee contributions (b to f)', m(d.g), 'g'],
+        ['Grand total of employer contributions (14.38%, box 3 of each Form A)', m(d.h), 'h'],
+        ['Grand total of employee and employer contributions (g + h)', m(d.i), 'i'],
+        ['Cumulative freelance GP locum pensionable income this year', m(d.j), 'j'],
+      ], note: 'Boxes c to f (added years, MPAVCs, additional pension, ERRBO) are not included: add them if you pay any.' },
+      { title: 'Paying', note: `Pay ${pdfText(money(d.i, 'GBP'))} to NHS England/PCSE (or your LHB) by ${d.payBy ? fmtSlash(d.payBy) : 'the 7th of the month after you are paid'}, quoting the UPR. Every Form A must be in within 10 weeks of the work. Check your tier at year end: you pay arrears or get a refund if it changes. Prepared with Locum GP Invoice; not the official NHS Pensions form.` },
+    ]);
+  }
+
+  async function downloadPdf(btn, make, filename) {
+    const span = btn.querySelector('span');
+    const label = span ? span.textContent : '';
+    btn.disabled = true;
+    if (span) span.textContent = 'Preparing PDF…';
+    try {
+      await saveFile(filename.replace(/[^\w.-]+/g, '_'), await make(), 'application/pdf');
+    } catch (err) {
+      toast('Couldn’t create the PDF: ' + err.message);
+    } finally {
+      btn.disabled = false;
+      if (span) span.textContent = label;
+    }
+  }
+
+  let penMonth = null;
+
+  function renderPension(ym) {
+    const s = state.settings;
+    const all = pensionForms();
+    const t = today();
+    if (ym && /^\d{4}-\d\d$/.test(ym)) penMonth = ym;
+    if (!penMonth) {
+      const past = all.map((f) => f.month).filter((m) => m <= t.slice(0, 7)).sort();
+      penMonth = past.length ? past[past.length - 1] : t.slice(0, 7);
+    }
+    if (!s.pensionOn && !all.length) {
+      app.innerHTML = `<section class="card pension-intro">
+        <h2 style="margin-top:0">NHS pension</h2>
+        <p>Pension your locum income in the NHS Pension Scheme. The app works out GP locum Form A for each invoice and Form B for each month from the sessions you log: dates worked, pensionable pay (90% of the fee), the 14.38% employer contribution and your tiered employee contribution.</p>
+        <p class="muted">Invoices to pensionable practices then include the employer contribution, so the practice pays it to you to pass on.</p>
+        <button class="primary" data-go="#/settings/pension">Set up NHS pension</button>
+      </section>`;
+      return;
+    }
+
+    const d = formBData(penMonth);
+    const y = taxYearOf(penMonth + '-01');
+    const yr = d.yr;
+    const missing = missingPensionDetails();
+    const badge = (f) => {
+      if (f.inv.pensionSubmitted) return '<span class="badge paid">Submitted</span>';
+      if (t > f.deadline) return '<span class="badge plain overdue">Over 10 weeks</span>';
+      const left = Math.round((dateOf(f.deadline) - dateOf(t)) / DAY_MS);
+      return `<span class="badge plain ${left <= 14 ? 'sent' : ''}">Submit by ${esc(fmtDate(f.deadline))}</span>`;
+    };
+    const late = all.filter((f) => !f.inv.pensionSubmitted && f.month !== penMonth && dateOf(f.deadline) - dateOf(t) <= 14 * DAY_MS);
+
+    app.innerHTML = `
+      <div class="dash-head">
+        <div class="year-pick" role="group" aria-label="Month">
+          <button class="icon-btn" id="pm-prev" aria-label="Previous month">${icon('back')}</button>
+          <h2>${esc(monthLong(penMonth))}</h2>
+          <button class="icon-btn flip" id="pm-next" aria-label="Next month">${icon('back')}</button>
+        </div>
+        <span class="muted">NHS pension year ${tyLabel(y)}</span>
+      </div>
+      ${missing.length ? `<p class="note-box">Add ${esc(missing.join(', '))} in <a href="#" data-go="#/settings/pension">Settings</a> to complete the forms.</p>` : ''}
+      ${late.length ? `<p class="note-box warn">${late.length} Form A${late.length > 1 ? 's' : ''} from other months ${late.length > 1 ? 'are' : 'is'} close to or past the 10-week limit: ${late.map((f) => `<a href="#" data-go="#/pension/${f.month}">${esc(f.inv.number)}</a>`).join(', ')}.</p>` : ''}
+
+      <div class="stats">
+        <div class="stat"><div class="label">Pensionable pay</div><div class="value">${money(d.a)}</div></div>
+        <div class="stat"><div class="label">Employee (${yr.tier}%)</div><div class="value">${money(d.b)}</div></div>
+        <div class="stat"><div class="label">Employer (14.38%)</div><div class="value">${money(d.h)}</div></div>
+        <div class="stat"><div class="label">To pay PCSE</div><div class="value">${money(d.i)}</div></div>
+      </div>
+
+      <section class="card" aria-labelledby="h-forma">
+        <h3 id="h-forma" style="margin-top:0">Form A: one per invoice</h3>
+        ${d.forms.length ? d.forms.map((f) => `<div class="forma" data-inv="${esc(f.inv.id)}">
+          <div class="row between forma-head">
+            <div><strong>${f.client ? esc(f.client.name) : 'Practice deleted'}</strong>
+              <span class="muted"> · <a href="#" data-go="#/invoice/${esc(f.inv.id)}">${esc(f.inv.number)}</a> · ${esc(f.inv.status === 'paid' ? 'paid ' + fmtDate(f.paidOn) : statusOf(f.inv))}</span></div>
+            ${badge(f)}
+          </div>
+          <p class="muted forma-dates">${f.periods.map((p) => esc(p.from === p.to ? fmtDate(p.from) : fmtDate(p.from) + ' – ' + fmtDate(p.to))).join(' · ')}</p>
+          <dl class="boxes">
+            <div><dt>Box 1 · Fee</dt><dd>${money(f.fee)}</dd></div>
+            <div><dt>Box 2 · Pensionable pay (90%)</dt><dd>${money(f.pay)}</dd></div>
+            <div><dt>Box 3 · Employer (14.38%)</dt><dd>${money(f.employer)}</dd></div>
+          </dl>
+          <div class="row forma-actions">
+            <button class="small" data-forma="${esc(f.inv.id)}">${icon('download')}<span>Form A PDF</span></button>
+            <label class="check"><input type="checkbox" data-submitted="${esc(f.inv.id)}" ${f.inv.pensionSubmitted ? 'checked' : ''}> Submitted</label>
+            ${f.client && !f.client.odsCode ? `<span class="muted sm">Add the practice ODS code in <a href="#" data-go="#/clients/${esc(f.client.id)}">its settings</a>.</span>` : ''}
+          </div>
+        </div>`).join('') : `<p class="muted">No pensionable invoices for work in ${esc(monthLong(penMonth))}. Invoice a practice from the calendar's month summary and the Form A appears here.</p>`}
+      </section>
+
+      <section class="card" aria-labelledby="h-formb">
+        <div class="row between">
+          <h3 id="h-formb" style="margin:0">Form B: ${esc(monthLong(penMonth))}</h3>
+          ${d.forms.length ? `<button class="primary small" id="formb">${icon('download')}<span>Form B PDF</span></button>` : ''}
+        </div>
+        ${d.forms.length ? `
+        <p class="muted small-note">Payment reference (UPR): <strong class="mono">${esc(d.upr)}</strong>${s.pensionRef ? '' : ' (add your membership number in Settings)'}</p>
+        <div class="scroll-x"><table class="tax-table">
+          <thead><tr><th>Practice</th><th>First day</th><th>Last day</th><th>Pay received</th><th class="num">Pensionable pay</th><th class="num">Employer</th></tr></thead>
+          <tbody>${d.lines.map((l) => `<tr><td>${l.f.client ? esc(l.f.client.name) : '–'}${l.f.client && l.f.client.eaCode ? `<div class="muted sm">EA ${esc(l.f.client.eaCode)}</div>` : ''}</td>
+            <td>${fmtSlash(l.from)}</td><td>${fmtSlash(l.to)}</td><td>${l.f.paidOn ? fmtSlash(l.f.paidOn) : '<span class="muted">Not yet</span>'}</td>
+            <td class="num">${money(l.pay)}</td><td class="num">${money(l.employer)}</td></tr>`).join('')}</tbody>
+        </table></div>
+        <dl class="tax-lines formb-lines">
+          <div><dt>a · Total pensionable pay</dt><dd>${money(d.a)}</dd></div>
+          <div><dt>b · Employee contributions (a × ${yr.tier}%)</dt><dd>${money(d.b)}</dd></div>
+          <div><dt>h · Employer contributions (14.38%)</dt><dd>${money(d.h)}</dd></div>
+          <div class="grand"><dt>i · Total to pay (g + h)</dt><dd>${money(d.i)}</dd></div>
+          <div><dt>j · Cumulative pensionable pay this year</dt><dd>${money(d.j)}</dd></div>
+        </dl>
+        <p class="muted small-note">${d.payBy ? `Pay by <strong>${esc(fmtDate(d.payBy))}</strong> (the 7th of the month after you were paid)` : 'Pay by the 7th of the month after the practices pay you'}, quoting the UPR. Boxes c to f (added years, AVCs, additional pension, ERRBO) aren’t included.</p>` : '<p class="muted">Nothing to declare for this month.</p>'}
+      </section>
+
+      <section class="card" aria-labelledby="h-tier">
+        <div class="row between">
+          <h3 id="h-tier" style="margin:0">Your tier for ${tyLabel(y)}</h3>
+          <button class="small" data-go="#/settings/pension">Pension settings</button>
+        </div>
+        <dl class="tax-lines">
+          <div><dt>Locum pensionable pay (${yr.locumDays} day${yr.locumDays === 1 ? '' : 's'})</dt><dd>${money(yr.pay)}</dd></div>
+          ${yr.otherPay || yr.otherDays ? `<div><dt>Other GP pensionable pay (${yr.otherDays} days)</dt><dd>${money(yr.otherPay)}</dd></div>` : ''}
+          <div><dt>Annualised pay (÷ ${yr.service} days × 365)</dt><dd>${money(yr.annual)}</dd></div>
+          <div><dt>Tier from annualised pay</dt><dd>${yr.auto}%</dd></div>
+          <div class="grand"><dt>Rate used on Form B${yr.chosen ? ' (your choice)' : ''}</dt><dd>${yr.tier}%</dd></div>
+        </dl>
+        ${yr.chosen && yr.tier < yr.auto ? `<p class="note-box warn">Your annualised pay so far is in the ${yr.auto}% tier. If it stays there, you’ll owe ${money(round2(yr.pay * (yr.auto - yr.tier) / 100))} of arrears at year end.</p>` : ''}
+        <p class="muted small-note">The tier counts all your GP pensionable pay. Any break in service, even one day, means annualising, so most freelance locums pay 12.5%. Add a salaried post’s pay and days in Settings. Bands as published from 1 April 2025. Check the current Form B and confirm with PCSE or your accountant; this is an estimate, not advice.</p>
+      </section>`;
+
+    app.querySelector('#pm-prev').onclick = () => { penMonth = shiftMonth(penMonth, -1); renderPension(); };
+    app.querySelector('#pm-next').onclick = () => { penMonth = shiftMonth(penMonth, 1); renderPension(); };
+    app.querySelectorAll('[data-forma]').forEach((b) => b.onclick = () => {
+      const f = d.forms.find((x) => x.inv.id === b.dataset.forma);
+      downloadPdf(b, () => formAPdf(f), `Form-A-${f.inv.number}.pdf`);
+    });
+    app.querySelectorAll('[data-submitted]').forEach((cb) => cb.onchange = () => {
+      const inv = invoiceById(cb.dataset.submitted);
+      inv.pensionSubmitted = cb.checked ? today() : '';
+      save(); renderPension();
+    });
+    const fb = app.querySelector('#formb');
+    if (fb) fb.onclick = () => downloadPdf(fb, () => formBPdf(penMonth), `Form-B-${penMonth}.pdf`);
+  }
+
   // ---------- Settings ----------
 
   function renderSettings(section) {
     const s = state.settings;
     const field = (k, label, type = 'text', extra = '') =>
-      `<label>${label}<input name="${k}" type="${type}" value="${esc(/^tax[A-Z]/.test(k) && !num(s[k]) ? '' : s[k])}" ${extra}></label>`;
+      `<label>${label}<input name="${k}" type="${type}" value="${esc(/^(tax|pensionOther)[A-Z]/.test(k) && !num(s[k]) ? '' : s[k])}" ${extra}></label>`;
     const DAYS = { weekdays: 'Weekdays', weekends: 'Weekends & bank holidays', all: 'Every day' };
 
     app.innerHTML = `
@@ -1845,6 +2245,26 @@
           <p class="muted small-note">The estimate uses England, Wales and Northern Ireland income tax and Class 4 National Insurance (2024/25 to 2027/28 rates). Early in the year, an expected income gives a steadier rate. Scottish taxpayer, or your accountant gave you a figure? Set a fixed rate.</p>
         </section>
 
+        <section class="card" id="pension">
+          <h3 style="margin-top:0">NHS pension</h3>
+          <p class="muted">For freelance GP locum work in England or Wales. Tell each practice before you start that you’ll pension the work. Work through a limited company can’t be pensioned this way, and out-of-hours or ICB work goes on the provider’s Solo form instead.</p>
+          <label class="check"><input type="checkbox" name="pensionOn" ${s.pensionOn ? 'checked' : ''}> I pension my locum income: add the 14.38% employer contribution to invoices and prepare Forms A and B</label>
+          <div class="grid">
+            ${field('niNumber', 'National Insurance number', 'text', 'autocomplete="off" autocapitalize="characters" placeholder="QQ 12 34 56 C"')}
+            ${field('pensionEa', 'PCSE or LHB EA code', 'text', 'autocomplete="off" autocapitalize="characters"')}
+            ${field('pensionRef', 'NHS Pensions membership number', 'text', 'inputmode="numeric" autocomplete="off" placeholder="8 digits, for the payment reference"')}
+            ${field('dob', 'Date of birth (for Form B)', 'date')}
+            <label>Employee contribution tier
+              <select name="pensionTier">
+                <option value="">Work it out for me</option>
+                ${PENSION.tiers.map(([, r]) => `<option value="${r}" ${hasVal(s.pensionTier) && num(s.pensionTier) === r ? 'selected' : ''}>${r}%</option>`).join('')}
+              </select></label>
+            ${field('pensionOtherPay', 'Other GP pensionable pay this year (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="e.g. a salaried post"')}
+            ${field('pensionOtherDays', 'Days of service in that post this year', 'number', 'inputmode="numeric" step="1" min="0" max="366" placeholder="365 if all year, no breaks"')}
+          </div>
+          <p class="muted small-note">Pensionable pay is 90% of your fee. Your tier is set by annualised pay: all GP pensionable pay ÷ days of service × 365.</p>
+        </section>
+
         <div class="savebar">
           <button class="primary" type="submit">Save settings</button>
           <span class="muted" id="saved" role="status"></span>
@@ -1894,8 +2314,16 @@
     form.onsubmit = (e) => {
       e.preventDefault();
       const el = form.elements;
-      ['name', 'gmc', 'email', 'phone', 'address', 'bankName', 'accountName', 'sortCode', 'accountNumber', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
-      ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected'].forEach((k) => { s[k] = num(el[k].value); });
+      ['name', 'gmc', 'email', 'phone', 'address', 'bankName', 'accountName', 'sortCode', 'accountNumber', 'payment', 'prefix', 'taxId', 'notes',
+        'niNumber', 'pensionEa', 'pensionRef', 'dob'].forEach((k) => { s[k] = el[k].value.trim(); });
+      ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected', 'pensionOtherPay'].forEach((k) => { s[k] = num(el[k].value); });
+      s.pensionOtherDays = Math.min(366, Math.max(0, Math.round(num(el.pensionOtherDays.value))));
+      s.niNumber = s.niNumber.toUpperCase();
+      s.pensionTier = el.pensionTier.value === '' ? '' : num(el.pensionTier.value);
+      const turnedOn = el.pensionOn.checked && !s.pensionOn;
+      s.pensionOn = el.pensionOn.checked;
+      // Switching pensions on: draft invoices to pensionable practices pick up the employer contribution.
+      if (turnedOn) state.invoices.forEach((inv) => { if (inv.status === 'draft' && pensionApplies(inv.clientId)) inv.pension = true; });
       s.taxOverride = hasVal(el.taxOverride.value.trim()) ? Math.min(100, Math.max(0, num(el.taxOverride.value))) : '';
       s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
       s.sortCode = fmtSortCode(s.sortCode);

@@ -31,7 +31,13 @@ python3 -m http.server 8000   # then visit http://localhost:8000
 - **GBP and UK formats** throughout; weeks start on Monday.
 - **Dashboard:** for each UK tax year (April to March), a stacked column chart of £ per month coloured by status (not invoiced, draft, sent, paid), a donut of the year's split by status, and a table view.
 - **Tax set-aside:** enter your yearly salary and expenses in Settings → Tax return. The Dashboard estimates the extra income tax and Class 4 NI on your locum profit (England, Wales and NI rates, 2024/25–2027/28) and shows how much to put aside per invoice, per month and per tax year. A fixed % can be set instead (e.g. Scottish taxpayers). An estimate, not tax advice.
-- **Practices** are managed in Settings.
+- **NHS pension (GP locum Forms A and B):** turn it on in Settings → NHS pension. Invoices to pensionable practices add the employer contribution (14.38% of pensionable pay, which is 90% of the fee). The **Pension** tab shows, for each month of work:
+  - a **Form A** per invoice: dates worked (consecutive days joined into one period), boxes 1–3, practice ODS and EA codes, and the 10-week submission deadline, with a *Submitted* tick;
+  - the month's **Form B**: one line per period, boxes a, b, g, h, i and j, the payment reference (UPR) and the date contributions are due (the 7th of the month after you're paid);
+  - your **tier**: annualised GP pensionable pay (including a salaried post, if you have one) sets the employee rate, or you can pick it yourself.
+
+  Each form downloads as a PDF summary of the values to enter on PCSE Online or the official form. It is not the official form itself. Rates are from the NHS Pensions 2026/27 Form A, with the tier bands last published on Form B (from April 2025).
+- **Practices** are managed in Settings, with their ODS and NHS Pension Scheme EA codes.
 - **Backup:** export and import all data as JSON.
 
 ## Data
