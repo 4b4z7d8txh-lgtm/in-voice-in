@@ -55,12 +55,35 @@
     }
   }
 
+  // NHS Pension Scheme, freelance GP locum (England & Wales), from the NHS Pensions GP locum
+  // Forms A and B. Pensionable pay is 90% of the fee; the practice adds the employer contribution
+  // (14.38% of pensionable pay, including the 0.08% levy) to the fee, and the locum forwards it to
+  // NHS England/PCSE (or the LHB) with their own tiered employee contribution.
+  const PENSION = {
+    share: 0.9,
+    employer: 0.1438,
+    // Tiered employee rates by annualised pensionable pay (bands from 1 April 2025, last
+    // published on Form B; the 2026/27 rates are unchanged).
+    tiers: [[13259, 5.2], [27797, 6.5], [33868, 8.3], [50845, 9.8], [65190, 10.7], [Infinity, 12.5]],
+  };
+  const tierFor = (annual) => PENSION.tiers.find(([upTo]) => Math.floor(annual) <= upTo)[1];
+
+  // Form A boxes 1–3 from an invoice's fee (excluding VAT and the employer contribution itself).
+  function pensionBoxes(fee) {
+    const pay = round2(fee * PENSION.share);
+    return { fee: round2(fee), pay, employer: round2(pay * PENSION.employer) };
+  }
+
   function totals(inv) {
     const subtotal = round2(inv.items.reduce((s, it) => s + num(it.qty) * num(it.price), 0));
     const discount = round2(Math.min(num(inv.discount), subtotal));
     const taxable = subtotal - discount;
     const tax = round2(taxable * num(inv.taxRate) / 100);
-    return { subtotal, discount, tax, total: round2(taxable + tax) };
+    // The pensionable fee leaves out re-billed mileage and expenses (lines with an expenseId).
+    const work = round2(inv.items.filter((it) => !it.expenseId).reduce((s, it) => s + num(it.qty) * num(it.price), 0));
+    const fee = round2(Math.max(0, work - discount));
+    const employer = inv.pension ? pensionBoxes(fee).employer : 0;
+    return { subtotal, discount, tax, fee, employer, total: round2(taxable + tax + employer) };
   }
 
   function statusOf(inv) {
@@ -162,10 +185,17 @@
       taxExpenses: 0,        // yearly allowable locum expenses (indemnity, GMC, BMA, travel…)
       taxExpected: 0,        // expected locum income this tax year (optional: sets the rate early in the year)
       taxOverride: '',       // fixed % to set aside instead of the estimate (e.g. Scottish taxpayers)
+      pensionOn: false,      // pension locum income in the NHS Pension Scheme (Forms A and B)
+      niNumber: '', pensionEa: '', pensionRef: '', dob: '',
+      pensionTier: '',       // employee tier %, '' = work it out from annualised pay
+      pensionOtherPay: 0,    // other GP pensionable pay this year (e.g. salaried post)
+      pensionOtherDays: 0,   // days of pensionable service in that post this year
+      vehicle: 'car',        // for HMRC mileage rates: car (or van), motorcycle, bicycle
     },
     clients: [],   // GP practices
     invoices: [],
     shifts: [],    // { id, clientId, date, start, end, breakMins, bankHoliday, note, invoiceId }
+    expenses: [],  // { id, kind: 'expense'|'mileage', date, category, note, amount, miles, rate, clientId, bill, receipt, invoiceId }
   });
 
   function normalize(data) {
@@ -176,6 +206,7 @@
       clients: Array.isArray(data.clients) ? data.clients : [],
       invoices: Array.isArray(data.invoices) ? data.invoices : [],
       shifts: Array.isArray(data.shifts) ? data.shifts : [],
+      expenses: Array.isArray(data.expenses) ? data.expenses : [],
     };
     const st = out.settings;
     if (!Array.isArray(st.bands)) st.bands = defaultBands();
@@ -254,7 +285,7 @@
     changed() { this.meta.changedAt = Date.now(); this.store(); },
     done() { this.meta.lastAt = Date.now(); this.meta.invoicesAt = state.invoices.length; delete this.meta.snoozeUntil; this.store(); },
     snooze() { this.meta.snoozeUntil = Date.now() + DAY_MS; this.store(); },
-    hasData: () => state.shifts.length > 0 || state.invoices.length > 0,
+    hasData: () => state.shifts.length > 0 || state.invoices.length > 0 || state.expenses.length > 0,
     due() {
       const m = this.meta, now = Date.now();
       if (HOSTED || !m.every || !this.hasData()) return false;    // hosted copies sync to the cloud already
@@ -307,6 +338,9 @@
       const months = {};
       state.shifts.forEach((sh) => { (months[sh.date.slice(0, 7)] = months[sh.date.slice(0, 7)] || []).push(sh); });
       Object.keys(months).forEach((k) => m.set('shifts_' + k, { shifts: months[k] }));
+      const expMonths = {};
+      state.expenses.forEach((e) => { (expMonths[e.date.slice(0, 7)] = expMonths[e.date.slice(0, 7)] || []).push(e); });
+      Object.keys(expMonths).forEach((k) => m.set('exp_' + k, { expenses: expMonths[k] }));
       return m;
     },
 
@@ -314,15 +348,17 @@
       let profile = {};
       const invoices = [];
       const shifts = [];
+      const expenses = [];
       docs.forEach((d) => {
         const body = d.data();
         if (d.id === 'profile') profile = body;
         else if (d.id.startsWith('inv_') && body && body.id) invoices.push(JSON.parse(JSON.stringify(body)));
         else if (d.id.startsWith('shifts_') && body && Array.isArray(body.shifts)) shifts.push(...JSON.parse(JSON.stringify(body.shifts)));
+        else if (d.id.startsWith('exp_') && body && Array.isArray(body.expenses)) expenses.push(...JSON.parse(JSON.stringify(body.expenses)));
       });
       // Newest first (by issue date, then number)
       invoices.sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || '') || (b.number || '').localeCompare(a.number || ''));
-      return normalize({ settings: JSON.parse(JSON.stringify(profile.settings || {})), clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices, shifts });
+      return normalize({ settings: JSON.parse(JSON.stringify(profile.settings || {})), clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices, shifts, expenses });
     },
 
     async connect() {
@@ -348,7 +384,7 @@
       if (snap.empty) {
         // Nothing in the cloud yet: upload whatever is on this device.
         this.ready = true;
-        if (initial && (state.invoices.length || state.clients.length || state.shifts.length || state.settings.name)) this.schedule(0);
+        if (initial && (state.invoices.length || state.clients.length || state.shifts.length || state.expenses.length || state.settings.name)) this.schedule(0);
         else setStatus('saved');
         return;
       }
@@ -660,11 +696,15 @@
     // Totals
     if (y > H - 50) { pdf.addPage(); y = 22; }
     y += 2;
-    const tx = R - 70;
+    const tx = R - (t.employer ? 92 : 70);
     const row = (label, value, bold) => { text(label, tx, y, { bold }); text(value, R, y, { bold, align: 'right' }); y += 6; };
     row('Subtotal', m(t.subtotal));
     if (t.discount) row('Discount', '-' + m(t.discount));
     if (num(inv.taxRate)) row('VAT (' + num(inv.taxRate) + '%)', m(t.tax));
+    if (t.employer) {
+      text('NHS pension employer contribution', tx, y); text(m(t.employer), R, y, { align: 'right' }); y += 4.2;
+      text('14.38% of pensionable pay (90% of fee)', tx, y, { size: 8, color: muted }); y += 6;
+    }
     pdf.setDrawColor(...ink); pdf.setLineWidth(0.6); pdf.line(tx, y - 3, R, y - 3); pdf.setLineWidth(0.2);
     y += 2.5;
     text('Total due', tx, y, { bold: true, size: 12 }); text(m(t.total), R, y, { bold: true, size: 12, align: 'right' });
@@ -693,6 +733,11 @@
 
   const clientById = (id) => state.clients.find((c) => c.id === id);
   const invoiceById = (id) => state.invoices.find((i) => i.id === id);
+  // Pension this practice's work? (Your setting, and the practice isn't excluded.)
+  const pensionApplies = (clientId) => {
+    const c = clientById(clientId);
+    return !!(state.settings.pensionOn && c && c.pensionable !== false);
+  };
 
   // Invoice numbers look like INV-2026-12-001: prefix, year and month of issue, then a
   // three-digit count that starts again at 001 each month.
@@ -720,6 +765,7 @@
       discount: 0,
       notes: s.notes,
     };
+    inv.pension = pensionApplies(inv.clientId);
     state.invoices.unshift(inv);
     save();
     return inv;
@@ -736,10 +782,11 @@
   }
 
   // One invoice for a practice from a set of sessions: a line per session and rate band.
-  function invoiceFromShifts(clientId, shifts) {
+  function invoiceFromShifts(clientId, shifts, exps) {
     const list = shifts.slice().sort(byTime);
     const inv = newInvoice();
     inv.clientId = clientId;
+    inv.pension = pensionApplies(clientId);
     inv.items = [];
     list.forEach((sh) => {
       const pr = priceShift(sh);
@@ -750,8 +797,11 @@
       });
       sh.invoiceId = inv.id;
     });
+    const extras = (exps || []).slice().sort((a, b) => a.date.localeCompare(b.date));
+    extras.forEach((e) => { inv.items.push(expenseLine(e)); e.invoiceId = inv.id; });
     if (!inv.items.length) inv.items.push({ description: '', qty: 1, price: 0 });
-    if (list.length) inv.period = { from: list[0].date, to: list[list.length - 1].date };
+    const dates = list.map((sh) => sh.date).concat(list.length ? [] : extras.map((e) => e.date)).sort();
+    if (dates.length) inv.period = { from: dates[0], to: dates[dates.length - 1] };
     save();
     return inv;
   }
@@ -785,6 +835,8 @@
     if (view === 'clients') return renderClients(parts[1]);
     if (view === 'settings') return renderSettings(parts[1]);
     if (view === 'dashboard') return renderDashboard();
+    if (view === 'pension') return renderPension(parts[1]);
+    if (view === 'expenses') return renderExpenses(parts.slice(1));
     if (view === 'invoices') return renderInvoices();
     return renderCalendar();
   }
@@ -901,6 +953,7 @@
           <span class="amt">${money(pr.amount)}</span>
         </button></li>`;
       }).join('')}</ul>` : '<p class="muted no-shifts">No sessions logged.</p>'}
+      ${dayExpenses(list)}
 
       ${state.clients.length ? `
       <div class="add-session">
@@ -920,6 +973,15 @@
       </div>` : `<div class="empty"><p>Add the practices you work for to start logging sessions.</p><button class="primary" data-go="#/clients/new">${icon('plus')}Add a practice</button></div>`}`;
 
     panel.querySelectorAll('[data-shift]').forEach((b) => b.onclick = () => { editShiftId = b.dataset.shift; drawDayPanel(); });
+    panel.querySelectorAll('[data-exp-go]').forEach((b) => b.onclick = () => { expReturn = '#/calendar'; go(b.dataset.expGo); });
+    panel.querySelectorAll('[data-quick-miles]').forEach((b) => b.onclick = () => {
+      const c = clientById(b.dataset.quickMiles);
+      const item = { id: uid(), kind: 'mileage', date: selDay, clientId: c.id, miles: num(c.miles), rate: num(c.mileageRate),
+        bill: !!num(c.mileageRate), note: '', invoiceId: null };
+      state.expenses.push(item);
+      save(); drawDayPanel(); drawMonthSummary();
+      toast(`${fmtMiles(item.miles)} logged · ${c.name}`, { label: 'Undo', onClick: () => { state.expenses = state.expenses.filter((x) => x !== item); save(); renderCalendar(); } });
+    });
     const sel = panel.querySelector('#sh-client');
     if (sel) sel.onchange = () => { if (!editing) lastClientId = sel.value; if (editShiftId !== null) updatePreview(); };
     panel.querySelectorAll('[data-preset]').forEach((b) => b.onclick = () => {
@@ -953,6 +1015,28 @@
     panel.querySelector('#sh-cancel').onclick = () => { editShiftId = null; drawDayPanel(); };
     const del = panel.querySelector('#sh-delete');
     if (del) del.onclick = () => removeWithUndo('shifts', editing, 'Session deleted', () => { editShiftId = null; renderCalendar(); });
+  }
+
+  // Mileage and costs logged on the selected day, with one-tap mileage for the practices worked at.
+  function dayExpenses(shifts) {
+    const mine = state.expenses.filter((e) => e.date === selDay);
+    const yr = mine.length ? expenseYear(taxYearOf(selDay)) : null;
+    const worked = [...new Set(shifts.map((sh) => sh.clientId))].map(clientById).filter(Boolean);
+    const quick = worked.filter((c) => num(c.miles) && !mine.some((e) => e.kind === 'mileage' && e.clientId === c.id));
+    if (!mine.length && !shifts.length) return '';
+    return `<div class="day-exp">
+      ${mine.length ? `<ul class="exp-chips">${mine.map((e) => {
+        const c = clientById(e.clientId);
+        return `<li><button class="exp-chip" data-exp-go="#/expenses/edit/${esc(e.id)}">
+          <span>${e.kind === 'mileage' ? 'Mileage ' + esc(fmtMiles(e.miles)) : esc(e.category)}${c ? ' · ' + esc(shortName(c)) : ''}</span>
+          <strong>${money(yr.byId.get(e.id))}</strong></button></li>`;
+      }).join('')}</ul>` : ''}
+      <div class="row exp-add">
+        ${quick.map((c) => `<button class="small" data-quick-miles="${esc(c.id)}">${icon('plus')}${esc(fmtMiles(c.miles))} to ${esc(shortName(c))}</button>`).join('')}
+        <button class="small" data-exp-go="#/expenses/new/mileage/${selDay}${worked[0] ? '/' + esc(worked[0].id) : ''}">${icon('plus')}Mileage</button>
+        <button class="small" data-exp-go="#/expenses/new/expense/${selDay}">${icon('plus')}Expense</button>
+      </div>
+    </div>`;
   }
 
   function shiftForm(sh, locked, holiday) {
@@ -996,13 +1080,17 @@
     const el = app.querySelector('#month-sum');
     const inMonth = state.shifts.filter((sh) => sh.date.slice(0, 7) === calMonth);
     const monthName = dateOf(calMonth + '-01').toLocaleDateString(LOCALE, { month: 'long' });
-    if (!inMonth.length) { el.innerHTML = `<h3 class="sum-title">${esc(monthName)}</h3><p class="muted">No sessions this month yet.</p>`; return; }
+    const expMonth = state.expenses.filter((e) => e.date.slice(0, 7) === calMonth && billable(e));
+    if (!inMonth.length && !expMonth.length) { el.innerHTML = `<h3 class="sum-title">${esc(monthName)}</h3><p class="muted">No sessions this month yet.</p>`; return; }
     const rows = state.clients.map((c) => {
       const mine = inMonth.filter((sh) => sh.clientId === c.id);
       const open = mine.filter(unbilled);
+      const exps = expMonth.filter((e) => e.clientId === c.id);
+      const expAmt = round2(exps.reduce((a, e) => a + billAmount(e), 0));
       return { c, n: mine.length, hours: mine.reduce((a, sh) => a + priceShift(sh).hours, 0),
-        amount: mine.reduce((a, sh) => a + priceShift(sh).amount, 0), open, openAmt: open.reduce((a, sh) => a + priceShift(sh).amount, 0) };
-    }).filter((r) => r.n);
+        amount: mine.reduce((a, sh) => a + priceShift(sh).amount, 0), open, exps, expAmt,
+        openAmt: open.reduce((a, sh) => a + priceShift(sh).amount, 0) + expAmt };
+    }).filter((r) => r.n || r.exps.length);
     const tot = rows.reduce((a, r) => ({ n: a.n + r.n, hours: a.hours + r.hours, amount: a.amount + r.amount }), { n: 0, hours: 0, amount: 0 });
     el.innerHTML = `
       <h3 class="sum-title">${esc(monthName)}: ${fmtHours(tot.hours)} · ${money(tot.amount)}</h3>
@@ -1011,13 +1099,14 @@
         <tbody>${rows.map((r) => `<tr>
           <td><span class="dot" style="--c:${esc(r.c.color)}" aria-hidden="true"></span><strong>${esc(r.c.name)}</strong></td>
           <td class="num">${r.n}</td><td class="num">${fmtHours(r.hours)}</td><td class="num">${money(r.amount)}</td>
-          <td class="num">${r.open.length ? `<button class="primary small" data-bill="${esc(r.c.id)}">Invoice ${money(r.openAmt)}</button>` : '<span class="badge paid">Invoiced</span>'}</td>
+          <td class="num">${r.open.length || r.exps.length ? `<button class="primary small" data-bill="${esc(r.c.id)}">Invoice ${money(r.openAmt)}</button>${r.expAmt ? `<div class="muted sm">incl. ${money(r.expAmt)} mileage/expenses</div>` : ''}` : '<span class="badge paid">Invoiced</span>'}</td>
         </tr>`).join('')}</tbody>
       </table>`;
     el.querySelectorAll('[data-bill]').forEach((b) => b.onclick = () => {
       const open = inMonth.filter((sh) => sh.clientId === b.dataset.bill && unbilled(sh));
-      const inv = invoiceFromShifts(b.dataset.bill, open);
-      toast(`Invoice ${inv.number} created from ${open.length} session${open.length > 1 ? 's' : ''}`);
+      const exps = expMonth.filter((e) => e.clientId === b.dataset.bill);
+      const inv = invoiceFromShifts(b.dataset.bill, open, exps);
+      toast(`Invoice ${inv.number} created from ${open.length} session${open.length === 1 ? '' : 's'}${exps.length ? ` and ${exps.length} expense${exps.length > 1 ? 's' : ''}` : ''}`);
       go('#/invoice/' + inv.id);
     });
   }
@@ -1130,6 +1219,7 @@
               ${['draft', 'sent', 'paid'].map((s) => `<option ${s === inv.status ? 'selected' : ''}>${s}</option>`).join('')}
             </select>
           </label>
+          <label>Paid on<input type="date" data-f="paidDate" value="${esc(inv.paidDate || '')}"></label>
         </div>
         ${state.clients.length ? '' : '<p class="muted">Tip: add practices in <a href="#" data-go="#/settings">Settings</a> first.</p>'}
       </div>
@@ -1145,6 +1235,7 @@
           <div class="grid" style="flex:1; max-width:360px">
             <label>Discount (amount)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="discount" value="${esc(inv.discount)}"></label>
             <label>VAT rate (%)<input type="number" inputmode="decimal" step="0.01" min="0" data-f="taxRate" value="${esc(inv.taxRate)}"></label>
+            <label class="check"><input type="checkbox" id="inv-pension" ${inv.pension ? 'checked' : ''}> Pension this work: add the NHS employer contribution (14.38% of 90% of the fee)</label>
           </div>
           <div class="totals" id="totals"></div>
         </div>
@@ -1167,6 +1258,7 @@
         <div><span>Subtotal</span><span>${money(t.subtotal, inv.currency)}</span></div>
         ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
         ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
+        ${t.employer ? `<div><span>NHS pension employer contribution</span><span>${money(t.employer, inv.currency)}</span></div>` : ''}
         <div class="grand"><span>Total</span><span>${money(t.total, inv.currency)}</span></div>`;
       app.querySelector('#bar-total').textContent = money(t.total, inv.currency);
       itemsEl.querySelectorAll('tr').forEach((tr, i) => {
@@ -1212,10 +1304,14 @@
         if (f === 'currency') v = v.toUpperCase();
         inv[f] = v;
         if (f === 'issueDate' && v) inv.dueDate = app.querySelector('[data-f=dueDate]').value = addDays(v, num(state.settings.paymentTerms));
+        if (f === 'status' && v === 'paid' && !inv.paidDate) inv.paidDate = app.querySelector('[data-f=paidDate]').value = today();
+        if (f === 'paidDate' && v && inv.status !== 'paid') inv.status = app.querySelector('[data-f=status]').value = 'paid';
+        if (f === 'clientId') inv.pension = app.querySelector('#inv-pension').checked = pensionApplies(v);
         save(); drawTotals();
       });
     });
 
+    app.querySelector('#inv-pension').onchange = (e) => { inv.pension = e.target.checked; save(); drawTotals(); };
     app.querySelector('#add-item').onclick = () => {
       inv.items.push({ description: '', qty: 1, price: 0 });
       save(); drawItems();
@@ -1243,6 +1339,7 @@
         <div class="row actions">
           <span class="badge ${st}">${st}</span>
           ${inv.status !== 'paid' ? `<button id="mark">${inv.status === 'draft' ? icon('send') + 'Mark as sent' : icon('check') + 'Mark as paid'}</button>` : ''}
+          ${inv.pension ? `<button id="forma">${icon('download')}<span>Form A</span></button>` : ''}
           <button id="duplicate">${icon('copy')}Duplicate</button>
           <button id="edit">${icon('edit')}Edit</button>
           <button class="primary" id="print">${icon('download')}<span>${!HOSTED && TOUCH && navigator.canShare ? 'Share PDF' : 'Download PDF'}</span></button>
@@ -1293,6 +1390,7 @@
           <div><span>Subtotal</span><span>${money(t.subtotal, inv.currency)}</span></div>
           ${t.discount ? `<div><span>Discount</span><span>−${money(t.discount, inv.currency)}</span></div>` : ''}
           ${num(inv.taxRate) ? `<div><span>VAT (${num(inv.taxRate)}%)</span><span>${money(t.tax, inv.currency)}</span></div>` : ''}
+          ${t.employer ? `<div><span>NHS pension employer contribution<small class="muted er-note">14.38% of pensionable pay (90% of fee)</small></span><span>${money(t.employer, inv.currency)}</span></div>` : ''}
           <div class="grand"><span>Total due</span><span>${money(t.total, inv.currency)}</span></div>
         </div>
         ${hasPayment(s) || s.payment ? `<div class="notes pay"><h4>Payment details</h4>
@@ -1325,11 +1423,13 @@
         btn.querySelector('span').textContent = label;
       }
     };
+    const fa = app.querySelector('#forma');
+    if (fa) fa.onclick = () => downloadPdf(fa, () => formAPdf(formA(inv)), `Form-A-${inv.number}.pdf`);
     app.querySelector('#duplicate').onclick = () => {
       const copy = newInvoice();
       Object.assign(copy, {
         clientId: inv.clientId, currency: inv.currency, taxRate: inv.taxRate,
-        discount: inv.discount, notes: inv.notes,
+        discount: inv.discount, notes: inv.notes, pension: !!inv.pension,
         items: inv.items.map((it) => { const x = Object.assign({}, it); delete x.shiftId; return x; }),
       });
       save(); go('#/invoice/' + copy.id + '/edit');
@@ -1386,6 +1486,22 @@
           <label>Phone<input name="phone" type="tel" value="${esc(editing.phone)}"></label>
           <label style="grid-column:1/-1">Address<textarea name="address">${esc(editing.address)}</textarea></label>
           <fieldset class="rates-box" style="grid-column:1/-1">
+            <legend>Travel</legend>
+            <div class="grid">
+              <label>Round trip from home (miles)<input name="miles" type="number" inputmode="decimal" step="0.1" min="0" value="${esc(editing.miles || '')}" placeholder="For one-tap mileage"></label>
+              <label>Practice pays mileage (£/mile)<input name="mileageRate" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(editing.mileageRate || '')}" placeholder="Leave empty if not"></label>
+            </div>
+            <p class="muted sm">If the practice pays mileage, it’s added to their invoice.</p>
+          </fieldset>
+          <fieldset class="rates-box" style="grid-column:1/-1">
+            <legend>NHS pension</legend>
+            <label class="check"><input type="checkbox" name="pensionable" ${editing.pensionable !== false ? 'checked' : ''}> Pension work at this practice${st.pensionOn ? '' : ' <span class="muted">(once NHS pension is on in Settings)</span>'}</label>
+            <div class="grid">
+              <label>Practice ODS code<input name="odsCode" value="${esc(editing.odsCode || '')}" autocomplete="off" autocapitalize="characters" placeholder="e.g. A12345"></label>
+              <label>NHS Pension Scheme EA code<input name="eaCode" value="${esc(editing.eaCode || '')}" autocomplete="off" autocapitalize="characters" placeholder="If known"></label>
+            </div>
+          </fieldset>
+          <fieldset class="rates-box" style="grid-column:1/-1">
             <legend>Rates</legend>
             <label class="check"><input type="checkbox" name="customRates" ${editing.customRates ? 'checked' : ''}> This practice pays different rates</label>
             <div class="rate-grid" ${editing.customRates ? '' : 'hidden'}>
@@ -1415,6 +1531,7 @@
       const data = {
         name: el['name'].value.trim(), contact: el.contact.value.trim(), email: el.email.value.trim(),
         phone: el.phone.value.trim(), address: el.address.value.trim(), customRates: el.customRates.checked,
+        pensionable: el.pensionable.checked, miles: num(el.miles.value), mileageRate: num(el.mileageRate.value), odsCode: el.odsCode.value.trim().toUpperCase(), eaCode: el.eaCode.value.trim().toUpperCase(),
         rates: { standard: hasVal(el.r_standard.value) ? num(el.r_standard.value) : '', bands },
       };
       if (editing.id) Object.assign(editing, data);
@@ -1455,17 +1572,19 @@
   const class4 = (p) => Math.max(0, Math.min(p, TAX.c4Upper) - TAX.c4Lower) * TAX.c4Main + Math.max(0, p - TAX.c4Upper) * TAX.c4Upper2;
 
   // -> { earnings, basis, profit, incomeTax, ni, total, rate }  rate = share of each £ earned to put aside
-  function taxPlan(earnings) {
+  function taxPlan(earnings, y) {
     const s = state.settings;
     const basis = Math.max(earnings, num(s.taxExpected));
-    const profit = Math.max(0, basis - num(s.taxExpenses));
+    const logged = y == null ? 0 : expenseYear(y).allowable;
+    const expenses = round2(num(s.taxExpenses) + logged);
+    const profit = Math.max(0, basis - expenses);
     const salary = Math.max(0, num(s.taxSalary));
     const it = incomeTax(salary + profit) - incomeTax(salary);
     const ni = class4(profit);
     const estRate = basis > 0 ? (it + ni) / basis : 0;
     const override = hasVal(s.taxOverride) ? num(s.taxOverride) / 100 : null;
     const rate = override != null ? override : estRate;
-    return { earnings, basis, profit, incomeTax: it, ni, rate, override: override != null, total: round2(earnings * rate) };
+    return { earnings, basis, logged, expenses, profit, incomeTax: it, ni, rate, override: override != null, total: round2(earnings * rate) };
   }
 
   // ---------- Dashboard ----------
@@ -1526,9 +1645,9 @@
     const sums = { unbilled: 0, draft: 0, sent: 0, paid: 0 };
     inYear.forEach((e) => { sums[e.cat] += e.amount; });
     const earned = CATS.reduce((a, c) => a + sums[c.key], 0);
-    const plan = taxPlan(earned);
+    const plan = taxPlan(earned, dashYear);
     const s = state.settings;
-    const taxSetUp = num(s.taxSalary) > 0 || num(s.taxExpenses) > 0 || num(s.taxExpected) > 0 || hasVal(s.taxOverride);
+    const taxSetUp = num(s.taxSalary) > 0 || num(s.taxExpenses) > 0 || plan.logged > 0 || num(s.taxExpected) > 0 || hasVal(s.taxOverride);
     const t = today();
     const overdue = inYear.filter((e) => e.inv && statusOf(e.inv) === 'overdue').reduce((a, e) => a + e.amount, 0);
 
@@ -1579,7 +1698,7 @@
           <div class="rate-big"><span class="muted">Set aside</span><strong>${pct(plan.rate)}</strong><span class="muted">of every £ you invoice</span></div>
           <dl class="tax-lines">
             <div><dt>Locum income${plan.basis > earned ? ' (expected)' : ''}</dt><dd>${money(plan.basis)}</dd></div>
-            <div><dt>Less expenses</dt><dd>−${money(Math.min(num(s.taxExpenses), plan.basis))}</dd></div>
+            <div><dt>Less expenses${plan.logged ? ` (<a href="#" data-go="#/expenses">${money(plan.logged)} logged</a>${num(s.taxExpenses) ? ` + ${money(num(s.taxExpenses))} other` : ''})` : ''}</dt><dd>−${money(Math.min(plan.expenses, plan.basis))}</dd></div>
             <div><dt>Taxable profit</dt><dd>${money(plan.profit)}</dd></div>
             <div><dt>Salary (taxed through PAYE)</dt><dd>${money(num(s.taxSalary))}</dd></div>
             <div><dt>Extra income tax</dt><dd>${money(plan.incomeTax)}</dd></div>
@@ -1612,11 +1731,11 @@
           <thead><tr><th>Tax year</th><th class="num">Earned</th><th class="num">Rate</th><th class="num">Set aside</th></tr></thead>
           <tbody>${years.slice().reverse().map((y) => {
             const e = all.filter((x) => taxYearOf(x.date) === y).reduce((a, x) => a + x.amount, 0);
-            const p = taxPlan(e);
+            const p = taxPlan(e, y);
             return `<tr class="${y === dashYear ? 'cur' : ''}"><td>${tyLabel(y)}</td><td class="num">${money(e)}</td><td class="num">${pct(p.rate)}</td><td class="num"><strong>${money(p.total)}</strong></td></tr>`;
           }).join('')}</tbody>
         </table>
-        <p class="muted small-note">Other years use this year’s salary and expenses.</p>
+        <p class="muted small-note">Other years use this year’s salary and other expenses, plus what you logged in that year.</p>
       </section>`;
 
     app.querySelector('#ty-prev').onclick = () => { dashYear--; renderDashboard(); };
@@ -1765,12 +1884,593 @@
     resizeT = setTimeout(() => { if (document.body.dataset.view === 'dashboard') renderDashboard(); }, 150);
   });
 
+  // ---------- NHS pension: GP locum Forms A and B ----------
+  // One Form A per pensionable invoice (the practice validates Part 2); one Form B per month,
+  // listing every Form A for work done that month, with the employee and employer contributions.
+
+  const fmtSlash = (iso) => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : '');
+  const MON = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+  // Dates worked as From–To periods: consecutive days join up; any break starts a new period.
+  function periodsOf(dates) {
+    const out = [];
+    [...new Set(dates)].sort().forEach((d) => {
+      const last = out[out.length - 1];
+      if (last && addDays(last.to, 1) === d) last.to = d;
+      else out.push({ from: d, to: d });
+    });
+    return out;
+  }
+  const periodDays = (p) => Math.round((dateOf(p.to) - dateOf(p.from)) / DAY_MS) + 1;
+
+  function formA(inv) {
+    const t = totals(inv);
+    const dates = state.shifts.filter((sh) => sh.invoiceId === inv.id).map((sh) => sh.date);
+    const periods = dates.length ? periodsOf(dates)
+      : [{ from: (inv.period && inv.period.from) || inv.issueDate, to: (inv.period && inv.period.to) || inv.issueDate }];
+    const last = periods[periods.length - 1].to;
+    return Object.assign(pensionBoxes(t.fee), {
+      inv, client: clientById(inv.clientId), periods, last,
+      month: periods[0].from.slice(0, 7),
+      deadline: addDays(last, 70), // the 10-week rule
+      paidOn: inv.status === 'paid' ? inv.paidDate || '' : '',
+    });
+  }
+  const pensionForms = () => state.invoices.filter((inv) => inv.pension).map(formA).filter((f) => f.fee > 0);
+
+  // Form B lists each period separately; the fee is split by what the sessions in each period earned.
+  function formBLines(f) {
+    const shifts = state.shifts.filter((sh) => sh.invoiceId === f.inv.id);
+    const raw = f.periods.map((p) => shifts.filter((sh) => sh.date >= p.from && sh.date <= p.to).reduce((a, sh) => a + priceShift(sh).amount, 0));
+    const sum = raw.reduce((a, x) => a + x, 0);
+    let payLeft = f.pay, erLeft = f.employer;
+    return f.periods.map((p, i) => {
+      const share = sum ? raw[i] / sum : 1 / f.periods.length;
+      const end = i === f.periods.length - 1;
+      const pay = end ? round2(payLeft) : round2(f.pay * share);
+      const employer = end ? round2(erLeft) : round2(f.employer * share);
+      payLeft -= pay; erLeft -= employer;
+      return { f, from: p.from, to: p.to, pay, employer };
+    });
+  }
+
+  // Annualised pay sets the tier: all GP pensionable pay ÷ days of pensionable service × 365.
+  function pensionYear(y) {
+    const s = state.settings;
+    const forms = pensionForms().filter((f) => taxYearOf(f.month + '-01') === y);
+    const days = new Set();
+    forms.forEach((f) => f.periods.forEach((p) => { for (let d = p.from; d <= p.to; d = addDays(d, 1)) days.add(d); }));
+    const pay = round2(forms.reduce((a, f) => a + f.pay, 0));
+    const otherPay = Math.max(0, num(s.pensionOtherPay));
+    const otherDays = Math.max(0, num(s.pensionOtherDays));
+    const service = Math.min(365, otherDays >= 365 ? 365 : otherDays + days.size);
+    const annual = service ? Math.floor(round2((pay + otherPay) / service * 365)) : 0;
+    const auto = tierFor(annual);
+    const tier = hasVal(s.pensionTier) ? num(s.pensionTier) : auto;
+    return { forms, pay, employer: round2(forms.reduce((a, f) => a + f.employer, 0)), locumDays: days.size,
+      otherPay, otherDays, service, annual, auto, tier, chosen: hasVal(s.pensionTier) };
+  }
+
+  function formBData(ym) {
+    const yr = pensionYear(taxYearOf(ym + '-01'));
+    const forms = yr.forms.filter((f) => f.month === ym).sort((a, b) => a.periods[0].from.localeCompare(b.periods[0].from));
+    const lines = forms.flatMap(formBLines);
+    const a = round2(lines.reduce((x, l) => x + l.pay, 0));
+    const h = round2(lines.reduce((x, l) => x + l.employer, 0));
+    const b = round2(a * yr.tier / 100);
+    const j = round2(yr.forms.filter((f) => f.month <= ym).reduce((x, f) => x + f.pay, 0));
+    const lastDay = forms.reduce((m, f) => (f.last > m ? f.last : m), ym + '-01');
+    const ref = (state.settings.pensionRef || '').replace(/\s/g, '');
+    const upr = `${ref || '########'}LOC${MON[+lastDay.slice(5, 7) - 1]}${lastDay.slice(0, 4)}`;
+    const paidDates = forms.map((f) => f.paidOn).filter(Boolean).sort();
+    // Contributions are due by the 7th of the month after you're paid.
+    const payBy = forms.length && paidDates.length === forms.length
+      ? shiftMonth(paidDates[paidDates.length - 1].slice(0, 7), 1) + '-07' : '';
+    return { yr, forms, lines, a, b, h, g: b, i: round2(b + h), j, upr, payBy };
+  }
+
+  const tyRange = (y) => `1 April ${y} to 31 March ${y + 1}`;
+  const missingPensionDetails = () => {
+    const s = state.settings;
+    return [['name', 'your name'], ['niNumber', 'NI number'], ['pensionEa', 'PCSE/LHB EA code'], ['pensionRef', 'NHS Pensions membership number (for the payment reference)']]
+      .filter(([k]) => !String(s[k] || '').trim()).map(([, label]) => label);
+  };
+
+  // A plain, readable summary PDF of the values the forms ask for (not the official form itself).
+  async function pensionPdf(title, subtitle, sections) {
+    const JsPDF = await loadPdfLib();
+    const pdf = new JsPDF({ unit: 'mm', format: 'a4' });
+    const W = pdf.internal.pageSize.getWidth(), H = pdf.internal.pageSize.getHeight();
+    const M = 18, R = W - M;
+    const ink = [29, 35, 48], muted = [107, 114, 128], rule = [227, 230, 235];
+    const text = (str, x, yy, o = {}) => {
+      pdf.setFont('helvetica', o.bold ? 'bold' : 'normal');
+      pdf.setFontSize(o.size || 10);
+      pdf.setTextColor(...(o.color || ink));
+      pdf.text(pdfText(str), x, yy, { align: o.align || 'left' });
+    };
+    const wrap = (str, width, size) => { pdf.setFontSize(size || 10); return pdf.splitTextToSize(pdfText(str), width); };
+    let y = 24;
+    const need = (h) => { if (y + h > H - 16) { pdf.addPage(); y = 22; } };
+
+    text(title, M, y, { bold: true, size: 18 }); y += 7;
+    wrap(subtitle, R - M, 9).forEach((l) => { text(l, M, y, { size: 9, color: muted }); y += 4.2; });
+    y += 6;
+
+    sections.forEach((sec) => {
+      need(16);
+      text(sec.title.toUpperCase(), M, y, { size: 8, bold: true, color: muted });
+      y += 2.5; pdf.setDrawColor(...rule); pdf.line(M, y, R, y); y += 6;
+      (sec.rows || []).forEach(([label, value, box]) => {
+        const ls = wrap(label, R - M - 52);
+        need(ls.length * 4.6 + 2);
+        ls.forEach((l, k) => text(l, M, y + k * 4.6));
+        if (box) text(box, R - 46, y, { size: 8, color: muted, align: 'right' });
+        text(value || '-', R, y, { bold: true, align: 'right' });
+        y += ls.length * 4.6 + 2;
+      });
+      if (sec.table) {
+        const { cols, rows } = sec.table;
+        const total = cols.reduce((a, c) => a + c.w, 0);
+        let x = M;
+        const xs = cols.map((c) => { const at = c.align === 'right' ? x + (c.w / total) * (R - M) : x; x += (c.w / total) * (R - M); return at; });
+        const head = () => {
+          cols.forEach((c, k) => text(c.h, xs[k], y, { size: 7.5, bold: true, color: muted, align: c.align }));
+          y += 2.5; pdf.line(M, y, R, y); y += 5;
+        };
+        head();
+        rows.forEach((r) => {
+          if (y + 6 > H - 16) { pdf.addPage(); y = 22; head(); }
+          r.forEach((v, k) => text(v, xs[k], y, { size: 9, align: cols[k].align, bold: cols[k].bold }));
+          y += 6;
+        });
+        if (!rows.length) { text('None', M, y, { color: muted }); y += 6; }
+      }
+      if (sec.note) wrap(sec.note, R - M, 9).forEach((l) => { need(5); text(l, M, y, { size: 9, color: muted }); y += 4.4; });
+      y += 6;
+    });
+    return pdf.output('blob');
+  }
+
+  function formAPdf(f) {
+    const s = state.settings, c = f.client || {};
+    const y = taxYearOf(f.month + '-01');
+    const m = (n) => pdfText(money(n, 'GBP'));
+    return pensionPdf('GP locum Form A details', `NHS Pension Scheme, ${tyRange(y)} · Invoice ${f.inv.number} · Prepared ${fmtSlash(today())}`, [
+      { title: 'Part 1: GP locum', rows: [
+        ['Your name', s.name], ['NI number', s.niNumber], ['PCSE or LHB EA code', s.pensionEa],
+        ['GMC registration number', s.gmc], ['Practice ODS code', c.odsCode],
+      ] },
+      { title: 'Dates worked', table: {
+        cols: [{ h: 'FROM', w: 1 }, { h: 'TO', w: 1 }, { h: 'DAYS', w: 0.6, align: 'right' }],
+        rows: f.periods.map((p) => [fmtSlash(p.from), fmtSlash(p.to), String(periodDays(p))]),
+      } },
+      { title: 'Part 2: for the practice to validate', rows: [
+        ['GP locum’s basic fee (excluding employer contributions)', m(f.fee), 'Box 1'],
+        ['GP locum’s pensionable pay (90% of box 1)', m(f.pay), 'Box 2'],
+        ['NHS Pension Scheme employer contributions (14.38% of box 2)', m(f.employer), 'Box 3'],
+        ['Work done for', c.name], ['NHS Pension Scheme EA code', c.eaCode],
+        ['Practice address', (c.address || '').replace(/\s*\n\s*/g, ', ')],
+      ] },
+      { title: 'Deadlines', note: `Submit by ${fmtSlash(f.deadline)}: NHS Pensions rejects locum work that ended more than 10 weeks ago. Pay the employee and employer contributions to NHS England/PCSE (or your LHB) by the 7th of the month after you are paid. In England, submit on PCSE Online; the practice approves Part 2 there. This is a summary of the values to enter, prepared with Locum GP Invoice. It is not the official NHS Pensions form.` },
+    ]);
+  }
+
+  function formBPdf(ym) {
+    const s = state.settings, d = formBData(ym), y = taxYearOf(ym + '-01');
+    const m = (n) => pdfText(money(n, 'GBP'));
+    return pensionPdf('GP locum Form B details', `NHS Pension Scheme, ${tyRange(y)} · ${monthLong(ym)} · Prepared ${fmtSlash(today())}`, [
+      { title: 'Personal details', rows: [
+        ['Unique payment reference (UPR)', d.upr], ['Name', s.name], ['Date of birth', fmtSlash(s.dob)],
+        ['NI number', s.niNumber], ['PCSE/LHB EA code', s.pensionEa], ['GMC number', s.gmc],
+        ['Home address', (s.address || '').replace(/\s*\n\s*/g, ', ')], ['Email address', s.email],
+        ['Month and year this form refers to', monthLong(ym)],
+      ] },
+      { title: `Part 1: tiered contribution rate ${d.yr.tier}%`, table: {
+        cols: [{ h: 'EA CODE', w: 0.8 }, { h: 'PRACTICE', w: 1.9 }, { h: 'FIRST DAY', w: 1 }, { h: 'LAST DAY', w: 1 }, { h: 'PAY RECEIVED', w: 1.1 },
+          { h: 'PENSIONABLE PAY', w: 1.25, align: 'right' }, { h: 'EMPLOYER', w: 1, align: 'right' }],
+        rows: d.lines.map((l) => [(l.f.client && l.f.client.eaCode) || '', pdfText((l.f.client && l.f.client.name) || '').slice(0, 26),
+          fmtSlash(l.from), fmtSlash(l.to), fmtSlash(l.f.paidOn), m(l.pay), m(l.employer)]),
+      } },
+      { title: 'Part 2', rows: [
+        ['Total pensionable pay (box 2 of each Form A)', m(d.a), 'a'],
+        [`Employee contributions (a × ${d.yr.tier}%)`, m(d.b), 'b'],
+        ['Grand total of employee contributions (b to f)', m(d.g), 'g'],
+        ['Grand total of employer contributions (14.38%, box 3 of each Form A)', m(d.h), 'h'],
+        ['Grand total of employee and employer contributions (g + h)', m(d.i), 'i'],
+        ['Cumulative freelance GP locum pensionable income this year', m(d.j), 'j'],
+      ], note: 'Boxes c to f (added years, MPAVCs, additional pension, ERRBO) are not included: add them if you pay any.' },
+      { title: 'Paying', note: `Pay ${pdfText(money(d.i, 'GBP'))} to NHS England/PCSE (or your LHB) by ${d.payBy ? fmtSlash(d.payBy) : 'the 7th of the month after you are paid'}, quoting the UPR. Every Form A must be in within 10 weeks of the work. Check your tier at year end: you pay arrears or get a refund if it changes. Prepared with Locum GP Invoice; not the official NHS Pensions form.` },
+    ]);
+  }
+
+  async function downloadPdf(btn, make, filename) {
+    const span = btn.querySelector('span');
+    const label = span ? span.textContent : '';
+    btn.disabled = true;
+    if (span) span.textContent = 'Preparing PDF…';
+    try {
+      await saveFile(filename.replace(/[^\w.-]+/g, '_'), await make(), 'application/pdf');
+    } catch (err) {
+      toast('Couldn’t create the PDF: ' + err.message);
+    } finally {
+      btn.disabled = false;
+      if (span) span.textContent = label;
+    }
+  }
+
+  let penMonth = null;
+
+  function renderPension(ym) {
+    const s = state.settings;
+    const all = pensionForms();
+    const t = today();
+    if (ym && /^\d{4}-\d\d$/.test(ym)) penMonth = ym;
+    if (!penMonth) {
+      const past = all.map((f) => f.month).filter((m) => m <= t.slice(0, 7)).sort();
+      penMonth = past.length ? past[past.length - 1] : t.slice(0, 7);
+    }
+    if (!s.pensionOn && !all.length) {
+      app.innerHTML = `<section class="card pension-intro">
+        <h2 style="margin-top:0">NHS pension</h2>
+        <p>Pension your locum income in the NHS Pension Scheme. The app works out GP locum Form A for each invoice and Form B for each month from the sessions you log: dates worked, pensionable pay (90% of the fee), the 14.38% employer contribution and your tiered employee contribution.</p>
+        <p class="muted">Invoices to pensionable practices then include the employer contribution, so the practice pays it to you to pass on.</p>
+        <button class="primary" data-go="#/settings/pension">Set up NHS pension</button>
+      </section>`;
+      return;
+    }
+
+    const d = formBData(penMonth);
+    const y = taxYearOf(penMonth + '-01');
+    const yr = d.yr;
+    const missing = missingPensionDetails();
+    const badge = (f) => {
+      if (f.inv.pensionSubmitted) return '<span class="badge paid">Submitted</span>';
+      if (t > f.deadline) return '<span class="badge plain overdue">Over 10 weeks</span>';
+      const left = Math.round((dateOf(f.deadline) - dateOf(t)) / DAY_MS);
+      return `<span class="badge plain ${left <= 14 ? 'sent' : ''}">Submit by ${esc(fmtDate(f.deadline))}</span>`;
+    };
+    const late = all.filter((f) => !f.inv.pensionSubmitted && f.month !== penMonth && dateOf(f.deadline) - dateOf(t) <= 14 * DAY_MS);
+
+    app.innerHTML = `
+      <div class="dash-head">
+        <div class="year-pick" role="group" aria-label="Month">
+          <button class="icon-btn" id="pm-prev" aria-label="Previous month">${icon('back')}</button>
+          <h2>${esc(monthLong(penMonth))}</h2>
+          <button class="icon-btn flip" id="pm-next" aria-label="Next month">${icon('back')}</button>
+        </div>
+        <span class="muted">NHS pension year ${tyLabel(y)}</span>
+      </div>
+      ${missing.length ? `<p class="note-box">Add ${esc(missing.join(', '))} in <a href="#" data-go="#/settings/pension">Settings</a> to complete the forms.</p>` : ''}
+      ${late.length ? `<p class="note-box warn">${late.length} Form A${late.length > 1 ? 's' : ''} from other months ${late.length > 1 ? 'are' : 'is'} close to or past the 10-week limit: ${late.map((f) => `<a href="#" data-go="#/pension/${f.month}">${esc(f.inv.number)}</a>`).join(', ')}.</p>` : ''}
+
+      <div class="stats">
+        <div class="stat"><div class="label">Pensionable pay</div><div class="value">${money(d.a)}</div></div>
+        <div class="stat"><div class="label">Employee (${yr.tier}%)</div><div class="value">${money(d.b)}</div></div>
+        <div class="stat"><div class="label">Employer (14.38%)</div><div class="value">${money(d.h)}</div></div>
+        <div class="stat"><div class="label">To pay PCSE</div><div class="value">${money(d.i)}</div></div>
+      </div>
+
+      <section class="card" aria-labelledby="h-forma">
+        <h3 id="h-forma" style="margin-top:0">Form A: one per invoice</h3>
+        ${d.forms.length ? d.forms.map((f) => `<div class="forma" data-inv="${esc(f.inv.id)}">
+          <div class="row between forma-head">
+            <div><strong>${f.client ? esc(f.client.name) : 'Practice deleted'}</strong>
+              <span class="muted"> · <a href="#" data-go="#/invoice/${esc(f.inv.id)}">${esc(f.inv.number)}</a> · ${esc(f.inv.status === 'paid' ? 'paid ' + fmtDate(f.paidOn) : statusOf(f.inv))}</span></div>
+            ${badge(f)}
+          </div>
+          <p class="muted forma-dates">${f.periods.map((p) => esc(p.from === p.to ? fmtDate(p.from) : fmtDate(p.from) + ' – ' + fmtDate(p.to))).join(' · ')}</p>
+          <dl class="boxes">
+            <div><dt>Box 1 · Fee</dt><dd>${money(f.fee)}</dd></div>
+            <div><dt>Box 2 · Pensionable pay (90%)</dt><dd>${money(f.pay)}</dd></div>
+            <div><dt>Box 3 · Employer (14.38%)</dt><dd>${money(f.employer)}</dd></div>
+          </dl>
+          <div class="row forma-actions">
+            <button class="small" data-forma="${esc(f.inv.id)}">${icon('download')}<span>Form A PDF</span></button>
+            <label class="check"><input type="checkbox" data-submitted="${esc(f.inv.id)}" ${f.inv.pensionSubmitted ? 'checked' : ''}> Submitted</label>
+            ${f.client && !f.client.odsCode ? `<span class="muted sm">Add the practice ODS code in <a href="#" data-go="#/clients/${esc(f.client.id)}">its settings</a>.</span>` : ''}
+          </div>
+        </div>`).join('') : `<p class="muted">No pensionable invoices for work in ${esc(monthLong(penMonth))}. Invoice a practice from the calendar's month summary and the Form A appears here.</p>`}
+      </section>
+
+      <section class="card" aria-labelledby="h-formb">
+        <div class="row between">
+          <h3 id="h-formb" style="margin:0">Form B: ${esc(monthLong(penMonth))}</h3>
+          ${d.forms.length ? `<button class="primary small" id="formb">${icon('download')}<span>Form B PDF</span></button>` : ''}
+        </div>
+        ${d.forms.length ? `
+        <p class="muted small-note">Payment reference (UPR): <strong class="mono">${esc(d.upr)}</strong>${s.pensionRef ? '' : ' (add your membership number in Settings)'}</p>
+        <div class="scroll-x"><table class="tax-table">
+          <thead><tr><th>Practice</th><th>First day</th><th>Last day</th><th>Pay received</th><th class="num">Pensionable pay</th><th class="num">Employer</th></tr></thead>
+          <tbody>${d.lines.map((l) => `<tr><td>${l.f.client ? esc(l.f.client.name) : '–'}${l.f.client && l.f.client.eaCode ? `<div class="muted sm">EA ${esc(l.f.client.eaCode)}</div>` : ''}</td>
+            <td>${fmtSlash(l.from)}</td><td>${fmtSlash(l.to)}</td><td>${l.f.paidOn ? fmtSlash(l.f.paidOn) : '<span class="muted">Not yet</span>'}</td>
+            <td class="num">${money(l.pay)}</td><td class="num">${money(l.employer)}</td></tr>`).join('')}</tbody>
+        </table></div>
+        <dl class="tax-lines formb-lines">
+          <div><dt>a · Total pensionable pay</dt><dd>${money(d.a)}</dd></div>
+          <div><dt>b · Employee contributions (a × ${yr.tier}%)</dt><dd>${money(d.b)}</dd></div>
+          <div><dt>h · Employer contributions (14.38%)</dt><dd>${money(d.h)}</dd></div>
+          <div class="grand"><dt>i · Total to pay (g + h)</dt><dd>${money(d.i)}</dd></div>
+          <div><dt>j · Cumulative pensionable pay this year</dt><dd>${money(d.j)}</dd></div>
+        </dl>
+        <p class="muted small-note">${d.payBy ? `Pay by <strong>${esc(fmtDate(d.payBy))}</strong> (the 7th of the month after you were paid)` : 'Pay by the 7th of the month after the practices pay you'}, quoting the UPR. Boxes c to f (added years, AVCs, additional pension, ERRBO) aren’t included.</p>` : '<p class="muted">Nothing to declare for this month.</p>'}
+      </section>
+
+      <section class="card" aria-labelledby="h-tier">
+        <div class="row between">
+          <h3 id="h-tier" style="margin:0">Your tier for ${tyLabel(y)}</h3>
+          <button class="small" data-go="#/settings/pension">Pension settings</button>
+        </div>
+        <dl class="tax-lines">
+          <div><dt>Locum pensionable pay (${yr.locumDays} day${yr.locumDays === 1 ? '' : 's'})</dt><dd>${money(yr.pay)}</dd></div>
+          ${yr.otherPay || yr.otherDays ? `<div><dt>Other GP pensionable pay (${yr.otherDays} days)</dt><dd>${money(yr.otherPay)}</dd></div>` : ''}
+          <div><dt>Annualised pay (÷ ${yr.service} days × 365)</dt><dd>${money(yr.annual)}</dd></div>
+          <div><dt>Tier from annualised pay</dt><dd>${yr.auto}%</dd></div>
+          <div class="grand"><dt>Rate used on Form B${yr.chosen ? ' (your choice)' : ''}</dt><dd>${yr.tier}%</dd></div>
+        </dl>
+        ${yr.chosen && yr.tier < yr.auto ? `<p class="note-box warn">Your annualised pay so far is in the ${yr.auto}% tier. If it stays there, you’ll owe ${money(round2(yr.pay * (yr.auto - yr.tier) / 100))} of arrears at year end.</p>` : ''}
+        <p class="muted small-note">The tier counts all your GP pensionable pay. Any break in service, even one day, means annualising, so most freelance locums pay 12.5%. Add a salaried post’s pay and days in Settings. Bands as published from 1 April 2025. Check the current Form B and confirm with PCSE or your accountant; this is an estimate, not advice.</p>
+      </section>`;
+
+    app.querySelector('#pm-prev').onclick = () => { penMonth = shiftMonth(penMonth, -1); renderPension(); };
+    app.querySelector('#pm-next').onclick = () => { penMonth = shiftMonth(penMonth, 1); renderPension(); };
+    app.querySelectorAll('[data-forma]').forEach((b) => b.onclick = () => {
+      const f = d.forms.find((x) => x.inv.id === b.dataset.forma);
+      downloadPdf(b, () => formAPdf(f), `Form-A-${f.inv.number}.pdf`);
+    });
+    app.querySelectorAll('[data-submitted]').forEach((cb) => cb.onchange = () => {
+      const inv = invoiceById(cb.dataset.submitted);
+      inv.pensionSubmitted = cb.checked ? today() : '';
+      save(); renderPension();
+    });
+    const fb = app.querySelector('#formb');
+    if (fb) fb.onclick = () => downloadPdf(fb, () => formBPdf(penMonth), `Form-B-${penMonth}.pdf`);
+  }
+
+  // ---------- Expenses and mileage ----------
+  // Costs are allowable against tax in the tax year they fall in. Mileage uses HMRC's approved
+  // mileage allowance payments (AMAP): for a car or van, 45p a mile for the first 10,000 business
+  // miles in the tax year and 25p after; motorcycles 24p; bicycles 20p.
+
+  const EXP_CATS = [
+    'Indemnity / medical defence', 'GMC, BMA and professional fees', 'Training, courses and CPD',
+    'Equipment and medical supplies', 'Parking, tolls and fares', 'Phone and internet', 'Accountancy',
+    'Locum chambers or agency fees', 'Use of home as office', 'Other',
+  ];
+  const AMAP = { car: { label: 'Car or van', first: 0.45, after: 0.25 }, motorcycle: { label: 'Motorcycle', first: 0.24, after: 0.24 },
+    bicycle: { label: 'Bicycle', first: 0.20, after: 0.20 } };
+  const AMAP_LIMIT = 10000;
+
+  const expInvoice = (e) => (e.invoiceId ? invoiceById(e.invoiceId) : null);
+  const billAmount = (e) => round2(e.kind === 'mileage' ? num(e.miles) * num(e.rate) : num(e.amount));
+  const billable = (e) => !!(e.bill && e.clientId && clientById(e.clientId) && !expInvoice(e) && billAmount(e) > 0);
+  const fmtMiles = (m) => (Math.round(num(m) * 10) / 10).toLocaleString(LOCALE, { maximumFractionDigits: 1 }) + ' mi';
+
+  function expenseLine(e) {
+    if (e.kind === 'mileage') {
+      return { description: `Mileage ${fmtDay(e.date)}${e.note ? ': ' + e.note : ''}`, qty: num(e.miles), price: num(e.rate), expenseId: e.id };
+    }
+    return { description: `${e.category}${e.note ? ': ' + e.note : ''} (${fmtDay(e.date)})`, qty: 1, price: num(e.amount), expenseId: e.id };
+  }
+
+  // -> { entries, cost, miles, mileage, allowable, billed, byId: Map(id -> tax value), byCat }
+  function expenseYear(y) {
+    const v = AMAP[state.settings.vehicle] || AMAP.car;
+    const entries = state.expenses.filter((e) => taxYearOf(e.date) === y).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+    const byId = new Map();
+    const byCat = {};
+    let miles = 0, mileage = 0, cost = 0, billed = 0;
+    entries.forEach((e) => {
+      let value;
+      if (e.kind === 'mileage') {
+        const m = Math.max(0, num(e.miles));
+        const atFirst = Math.max(0, Math.min(m, AMAP_LIMIT - miles));
+        value = round2(atFirst * v.first + (m - atFirst) * v.after);
+        miles += m; mileage += value;
+      } else {
+        value = round2(Math.max(0, num(e.amount)));
+        cost += value;
+        byCat[e.category] = (byCat[e.category] || 0) + value;
+      }
+      if (e.bill && e.clientId) billed += billAmount(e);
+      byId.set(e.id, value);
+    });
+    return { entries, cost: round2(cost), miles, mileage: round2(mileage), allowable: round2(cost + mileage), billed: round2(billed), byId, byCat, vehicle: v };
+  }
+
+  let expYear = taxYearOf(today());
+  let expReturn = '#/expenses'; // where the form's Back and Save go: the list, or the calendar
+
+  function renderExpenses(parts) {
+    if (parts[0] === 'new' || parts[0] === 'edit') return renderExpenseForm(parts);
+    expReturn = '#/expenses';
+    const y = expYear;
+    const yr = expenseYear(y);
+    const years = [...new Set(state.expenses.map((e) => taxYearOf(e.date)).concat(taxYearOf(today())))].sort((a, b) => a - b);
+    const months = [...new Set(yr.entries.map((e) => e.date.slice(0, 7)))].sort().reverse();
+    const v = yr.vehicle;
+
+    app.innerHTML = `
+      <div class="dash-head">
+        <div class="year-pick" role="group" aria-label="Tax year">
+          <button class="icon-btn" id="ey-prev" aria-label="Previous tax year">${icon('back')}</button>
+          <h2>Tax year ${tyLabel(y)}</h2>
+          <button class="icon-btn flip" id="ey-next" aria-label="Next tax year">${icon('back')}</button>
+        </div>
+        <div class="row">
+          <button data-go="#/expenses/new/mileage">${icon('plus')}Mileage</button>
+          <button class="primary" data-go="#/expenses/new/expense">${icon('plus')}Expense</button>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="label">Expenses</div><div class="value">${money(yr.cost)}</div></div>
+        <div class="stat"><div class="label">Mileage (${esc(fmtMiles(yr.miles))})</div><div class="value">${money(yr.mileage)}</div></div>
+        <div class="stat"><div class="label">Allowable for tax</div><div class="value">${money(yr.allowable)}</div></div>
+        <div class="stat"><div class="label">Billed to practices</div><div class="value">${money(yr.billed)}</div></div>
+      </div>
+
+      <section class="card">
+        ${yr.entries.length ? months.map((ym) => {
+          const list = yr.entries.filter((e) => e.date.slice(0, 7) === ym).slice().reverse();
+          return `<h3 class="sum-title">${esc(monthLong(ym))}</h3>
+          <table class="list exp-list"><tbody>${list.map((e) => {
+            const c = clientById(e.clientId), inv = expInvoice(e);
+            const what = e.kind === 'mileage' ? `Mileage · ${esc(fmtMiles(e.miles))}` : esc(e.category);
+            return `<tr class="clickable" data-exp="${esc(e.id)}" tabindex="0" role="link" aria-label="${esc(fmtDate(e.date))}, ${what}, ${esc(money(yr.byId.get(e.id)))}">
+              <td class="exp-date">${esc(fmtDay(e.date))}</td>
+              <td><strong>${what}</strong>${e.note ? `<div class="muted sm">${esc(e.note)}</div>` : ''}</td>
+              <td>${c ? `<span class="dot" style="--c:${esc(c.color)}" aria-hidden="true"></span>${esc(c.name)}` : ''}
+                ${inv ? `<div class="muted sm">Billed on ${esc(inv.number)}</div>` : e.bill && c ? '<div class="muted sm">To bill</div>' : ''}</td>
+              <td class="num"><strong>${money(yr.byId.get(e.id))}</strong>${e.kind === 'expense' && !e.receipt ? '<div class="muted sm">No receipt</div>' : ''}</td>
+            </tr>`;
+          }).join('')}</tbody></table>`;
+        }).join('') : `<div class="empty"><p>No expenses or mileage logged for ${tyLabel(y)}.</p>
+          <p class="muted">Log mileage straight from a day on the calendar, or add costs here: indemnity, GMC and BMA fees, courses, parking.</p></div>`}
+      </section>
+
+      ${yr.entries.length ? `<section class="card">
+        <h3 style="margin-top:0">For your tax return</h3>
+        <dl class="tax-lines">
+          ${Object.keys(yr.byCat).sort().map((k) => `<div><dt>${esc(k)}</dt><dd>${money(yr.byCat[k])}</dd></div>`).join('')}
+          <div><dt>Mileage: ${esc(fmtMiles(yr.miles))} (${esc(v.label.toLowerCase())}, HMRC rates)</dt><dd>${money(yr.mileage)}</dd></div>
+          <div class="grand"><dt>Total allowable</dt><dd>${money(yr.allowable)}</dd></div>
+        </dl>
+        <p class="muted small-note">Mileage is valued at ${Math.round(v.first * 100)}p a mile${v.first !== v.after ? ` for the first 10,000 miles in the tax year, then ${Math.round(v.after * 100)}p` : ''}. Claiming mileage replaces the actual running costs of the vehicle. Travel from home to a practice counts as business travel for most locums, but check with your accountant. Mileage and expenses a practice pays you back are income too: they’re already in your invoices.</p>
+        <div class="row"><button id="exp-csv">${icon('download')}<span>Export ${tyLabel(y)} as CSV</span></button>
+          <button class="small" data-go="#/settings/tax">Vehicle and tax settings</button></div>
+      </section>` : ''}`;
+
+    app.querySelector('#ey-prev').onclick = () => { expYear--; renderExpenses([]); };
+    app.querySelector('#ey-next').onclick = () => { expYear++; renderExpenses([]); };
+    app.querySelectorAll('tr[data-exp]').forEach((tr) => tr.onclick = () => go('#/expenses/edit/' + tr.dataset.exp));
+    const csv = app.querySelector('#exp-csv');
+    if (csv) csv.onclick = () => {
+      const q = (x) => `"${String(x == null ? '' : x).replace(/"/g, '""')}"`;
+      const rows = [['Date', 'Type', 'Category', 'Details', 'Practice', 'Miles', 'Amount paid (£)', 'Allowable for tax (£)', 'Billed to practice (£)', 'Invoice', 'Receipt kept']];
+      yr.entries.forEach((e) => {
+        const c = clientById(e.clientId), inv = expInvoice(e);
+        rows.push([e.date, e.kind === 'mileage' ? 'Mileage' : 'Expense', e.kind === 'mileage' ? 'Mileage' : e.category, e.note, c ? c.name : '',
+          e.kind === 'mileage' ? num(e.miles) : '', e.kind === 'mileage' ? '' : num(e.amount).toFixed(2), yr.byId.get(e.id).toFixed(2),
+          e.bill && c ? billAmount(e).toFixed(2) : '', inv ? inv.number : '', e.kind === 'mileage' ? '' : e.receipt ? 'Yes' : 'No']);
+      });
+      saveFile(`expenses-${tyLabel(y).replace('/', '-')}.csv`, rows.map((r) => r.map(q).join(',')).join('\r\n') + '\r\n', 'text/csv');
+    };
+  }
+
+  // #/expenses/new/<kind>[/<date>[/<practice id>]]  or  #/expenses/edit/<id>
+  function renderExpenseForm(parts) {
+    const editing = parts[0] === 'edit' ? state.expenses.find((e) => e.id === parts[1]) : null;
+    if (parts[0] === 'edit' && !editing) return go('#/expenses');
+    const c0 = editing ? clientById(editing.clientId) : clientById(parts[3] || '');
+    const e = editing || {
+      kind: parts[1] === 'mileage' ? 'mileage' : 'expense', date: /^\d{4}-\d\d-\d\d$/.test(parts[2] || '') ? parts[2] : today(),
+      category: EXP_CATS[0], note: '', amount: '', miles: c0 && num(c0.miles) ? num(c0.miles) : '',
+      rate: c0 && num(c0.mileageRate) ? num(c0.mileageRate) : '', clientId: c0 ? c0.id : '',
+      bill: !!(c0 && num(c0.mileageRate) && parts[1] === 'mileage'), receipt: true,
+    };
+    const inv = editing ? expInvoice(editing) : null;
+    const dis = inv ? 'disabled' : '';
+    const back = () => go(expReturn);
+
+    app.innerHTML = `
+      <div class="row between" style="margin-bottom:16px">
+        <button class="link" id="back">${icon('back')}${expReturn === '#/calendar' ? 'Calendar' : 'Expenses'}</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">${editing ? (inv ? 'Billed ' : 'Edit ') : 'Add '}${e.kind === 'mileage' ? 'mileage' : 'expense'}</h3>
+        <form id="exp-form" class="grid">
+          ${editing ? '' : `<div class="seg" role="radiogroup" aria-label="Type" style="grid-column:1/-1">
+            <label><input type="radio" name="kind" value="mileage" ${e.kind === 'mileage' ? 'checked' : ''}><span>Mileage</span></label>
+            <label><input type="radio" name="kind" value="expense" ${e.kind === 'expense' ? 'checked' : ''}><span>Expense</span></label>
+          </div>`}
+          <label>Date<input type="date" name="date" value="${esc(e.date)}" required ${dis}></label>
+          <label>Practice${e.kind === 'mileage' ? '' : ' (optional)'}
+            <select name="clientId" ${dis}><option value="">${e.kind === 'mileage' ? 'Other journey' : 'None'}</option>
+              ${state.clients.map((c) => `<option value="${esc(c.id)}" ${c.id === e.clientId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+            </select></label>
+          ${e.kind === 'mileage' ? `
+            <label>Miles<input name="miles" type="number" inputmode="decimal" step="0.1" min="0" value="${esc(e.miles)}" required placeholder="Round trip" ${dis}></label>
+            <label>Journey (optional)<input name="note" value="${esc(e.note)}" placeholder="e.g. Home to surgery and back, home visits" ${dis}></label>`
+          : `
+            <label>Category<select name="category" ${dis}>${EXP_CATS.concat(EXP_CATS.includes(e.category) ? [] : [e.category]).map((k) => `<option ${k === e.category ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>
+            <label>Amount (£)<input name="amount" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(e.amount)}" required ${dis}></label>
+            <label style="grid-column:1/-1">Details (optional)<input name="note" value="${esc(e.note)}" placeholder="e.g. MDU annual subscription, RCGP course" ${dis}></label>
+            <label class="check"><input type="checkbox" name="receipt" ${e.receipt ? 'checked' : ''} ${dis}> I’ve kept the receipt</label>`}
+          <fieldset class="rates-box" style="grid-column:1/-1" ${e.clientId ? '' : 'hidden'} id="bill-box">
+            <legend>Bill the practice</legend>
+            <label class="check"><input type="checkbox" name="bill" ${e.bill ? 'checked' : ''} ${dis}> Add to this practice’s next invoice</label>
+            ${e.kind === 'mileage' ? `<label class="rate-in" ${e.bill ? '' : 'hidden'}>Rate the practice pays (£/mile)<input name="rate" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(e.rate)}" ${dis}></label>` : ''}
+            <p class="muted sm" id="bill-preview" aria-live="polite"></p>
+          </fieldset>
+          ${inv ? `<p class="muted" style="grid-column:1/-1">This is on invoice ${esc(inv.number)}. Delete that invoice to change it.</p>
+            <div class="row" style="grid-column:1/-1"><button type="button" data-go="#/invoice/${esc(inv.id)}">Open ${esc(inv.number)}</button></div>`
+          : `<div class="row" style="grid-column:1/-1">
+            <button class="primary" type="submit">${editing ? 'Save changes' : 'Add'}</button>
+            <button type="button" id="cancel">Cancel</button>
+            ${editing ? `<button type="button" class="danger" id="delete" style="margin-left:auto">${icon('trash')}Delete</button>` : ''}
+          </div>`}
+        </form>
+      </div>`;
+
+    const f = app.querySelector('#exp-form');
+    const el = f.elements;
+    app.querySelector('#back').onclick = back;
+    const cancel = app.querySelector('#cancel');
+    if (cancel) cancel.onclick = back;
+    // Switching type keeps what's been typed in common fields.
+    f.querySelectorAll('[name=kind]').forEach((r) => r.onchange = () => {
+      const clientId = el.clientId.value;
+      go(`#/expenses/new/${r.value}/${el.date.value || today()}${clientId ? '/' + clientId : ''}`);
+    });
+    const preview = () => {
+      const out = app.querySelector('#bill-preview');
+      const rateIn = f.querySelector('.rate-in');
+      if (rateIn) rateIn.hidden = !el.bill.checked;
+      out.textContent = el.bill.checked ? 'Adds ' + money(billAmount({ kind: e.kind, miles: el.miles && el.miles.value, rate: el.rate && el.rate.value, amount: el.amount && el.amount.value })) + ' to the invoice.' : '';
+    };
+    el.clientId.onchange = () => {
+      const c = clientById(el.clientId.value);
+      app.querySelector('#bill-box').hidden = !c;
+      if (c && e.kind === 'mileage') {
+        if (!num(el.miles.value) && num(c.miles)) el.miles.value = num(c.miles);
+        el.rate.value = num(c.mileageRate) ? num(c.mileageRate) : '';
+        el.bill.checked = !!num(c.mileageRate);
+      }
+      preview();
+    };
+    f.addEventListener('input', preview);
+    preview();
+    f.onsubmit = (ev) => {
+      ev.preventDefault();
+      const data = {
+        kind: e.kind, date: el.date.value || today(), clientId: el.clientId.value, note: el.note.value.trim(),
+        bill: !!(el.clientId.value && el.bill.checked),
+      };
+      if (e.kind === 'mileage') Object.assign(data, { miles: num(el.miles.value), rate: num(el.rate.value) });
+      else Object.assign(data, { category: el.category.value, amount: round2(num(el.amount.value)), receipt: el.receipt.checked });
+      if (editing) { Object.assign(editing, data); save(); toast('Saved'); }
+      else {
+        const item = Object.assign({ id: uid(), invoiceId: null }, data);
+        state.expenses.push(item);
+        save();
+        toast(e.kind === 'mileage' ? `${fmtMiles(item.miles)} logged` : 'Expense added', {
+          label: 'Undo', onClick: () => { state.expenses = state.expenses.filter((x) => x !== item); save(); route(); },
+        });
+      }
+      expYear = taxYearOf(data.date);
+      back();
+    };
+    const del = app.querySelector('#delete');
+    if (del) del.onclick = () => removeWithUndo('expenses', editing, 'Deleted', () => go('#/expenses'));
+  }
+
   // ---------- Settings ----------
 
   function renderSettings(section) {
     const s = state.settings;
     const field = (k, label, type = 'text', extra = '') =>
-      `<label>${label}<input name="${k}" type="${type}" value="${esc(/^tax[A-Z]/.test(k) && !num(s[k]) ? '' : s[k])}" ${extra}></label>`;
+      `<label>${label}<input name="${k}" type="${type}" value="${esc(/^(tax|pensionOther)[A-Z]/.test(k) && !num(s[k]) ? '' : s[k])}" ${extra}></label>`;
     const DAYS = { weekdays: 'Weekdays', weekends: 'Weekends & bank holidays', all: 'Every day' };
 
     app.innerHTML = `
@@ -1838,11 +2538,32 @@
           <p class="muted">Used on the Dashboard to work out how much of each invoice to put aside for your self assessment bill. Your salary is taxed through PAYE, so locum income is taxed at the rates above it.</p>
           <div class="grid">
             ${field('taxSalary', 'Yearly salary before tax (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="0"')}
-            ${field('taxExpenses', 'Yearly locum expenses (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="e.g. indemnity, GMC, BMA, travel"')}
+            ${field('taxExpenses', 'Other yearly expenses you don’t log (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Logged expenses and mileage are added"')}
+            <label>Vehicle for mileage<select name="vehicle">${Object.keys(AMAP).map((k) => `<option value="${k}" ${k === (s.vehicle || 'car') ? 'selected' : ''}>${AMAP[k].label}</option>`).join('')}</select></label>
             ${field('taxExpected', 'Expected locum income this year (£, optional)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Leave empty to use what you log"')}
             ${field('taxOverride', 'Fixed set-aside rate (%, optional)', 'number', 'inputmode="decimal" step="0.1" min="0" max="100" placeholder="Leave empty to estimate"')}
           </div>
           <p class="muted small-note">The estimate uses England, Wales and Northern Ireland income tax and Class 4 National Insurance (2024/25 to 2027/28 rates). Early in the year, an expected income gives a steadier rate. Scottish taxpayer, or your accountant gave you a figure? Set a fixed rate.</p>
+        </section>
+
+        <section class="card" id="pension">
+          <h3 style="margin-top:0">NHS pension</h3>
+          <p class="muted">For freelance GP locum work in England or Wales. Tell each practice before you start that you’ll pension the work. Work through a limited company can’t be pensioned this way, and out-of-hours or ICB work goes on the provider’s Solo form instead.</p>
+          <label class="check"><input type="checkbox" name="pensionOn" ${s.pensionOn ? 'checked' : ''}> I pension my locum income: add the 14.38% employer contribution to invoices and prepare Forms A and B</label>
+          <div class="grid">
+            ${field('niNumber', 'National Insurance number', 'text', 'autocomplete="off" autocapitalize="characters" placeholder="QQ 12 34 56 C"')}
+            ${field('pensionEa', 'PCSE or LHB EA code', 'text', 'autocomplete="off" autocapitalize="characters"')}
+            ${field('pensionRef', 'NHS Pensions membership number', 'text', 'inputmode="numeric" autocomplete="off" placeholder="8 digits, for the payment reference"')}
+            ${field('dob', 'Date of birth (for Form B)', 'date')}
+            <label>Employee contribution tier
+              <select name="pensionTier">
+                <option value="">Work it out for me</option>
+                ${PENSION.tiers.map(([, r]) => `<option value="${r}" ${hasVal(s.pensionTier) && num(s.pensionTier) === r ? 'selected' : ''}>${r}%</option>`).join('')}
+              </select></label>
+            ${field('pensionOtherPay', 'Other GP pensionable pay this year (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="e.g. a salaried post"')}
+            ${field('pensionOtherDays', 'Days of service in that post this year', 'number', 'inputmode="numeric" step="1" min="0" max="366" placeholder="365 if all year, no breaks"')}
+          </div>
+          <p class="muted small-note">Pensionable pay is 90% of your fee. Your tier is set by annualised pay: all GP pensionable pay ÷ days of service × 365.</p>
         </section>
 
         <div class="savebar">
@@ -1894,8 +2615,17 @@
     form.onsubmit = (e) => {
       e.preventDefault();
       const el = form.elements;
-      ['name', 'gmc', 'email', 'phone', 'address', 'bankName', 'accountName', 'sortCode', 'accountNumber', 'payment', 'prefix', 'taxId', 'notes'].forEach((k) => { s[k] = el[k].value.trim(); });
-      ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected'].forEach((k) => { s[k] = num(el[k].value); });
+      ['name', 'gmc', 'email', 'phone', 'address', 'bankName', 'accountName', 'sortCode', 'accountNumber', 'payment', 'prefix', 'taxId', 'notes',
+        'niNumber', 'pensionEa', 'pensionRef', 'dob'].forEach((k) => { s[k] = el[k].value.trim(); });
+      ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected', 'pensionOtherPay'].forEach((k) => { s[k] = num(el[k].value); });
+      s.pensionOtherDays = Math.min(366, Math.max(0, Math.round(num(el.pensionOtherDays.value))));
+      s.niNumber = s.niNumber.toUpperCase();
+      s.vehicle = AMAP[el.vehicle.value] ? el.vehicle.value : 'car';
+      s.pensionTier = el.pensionTier.value === '' ? '' : num(el.pensionTier.value);
+      const turnedOn = el.pensionOn.checked && !s.pensionOn;
+      s.pensionOn = el.pensionOn.checked;
+      // Switching pensions on: draft invoices to pensionable practices pick up the employer contribution.
+      if (turnedOn) state.invoices.forEach((inv) => { if (inv.status === 'draft' && pensionApplies(inv.clientId)) inv.pension = true; });
       s.taxOverride = hasVal(el.taxOverride.value.trim()) ? Math.min(100, Math.max(0, num(el.taxOverride.value))) : '';
       s.currency = (el.currency.value.trim() || 'GBP').toUpperCase();
       s.sortCode = fmtSortCode(s.sortCode);
@@ -1943,7 +2673,7 @@
     };
     app.querySelector('#reset').onclick = async () => {
       const where = cloud.col ? 'everywhere (this device and the cloud)' : 'from this browser';
-      if (!await ask(`Erase all sessions, invoices, practices and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
+      if (!await ask(`Erase all sessions, expenses, invoices, practices and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
       state = defaultState();
       save(); go('#/calendar');
     };
