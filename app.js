@@ -79,8 +79,11 @@
     const discount = round2(Math.min(num(inv.discount), subtotal));
     const taxable = subtotal - discount;
     const tax = round2(taxable * num(inv.taxRate) / 100);
-    const employer = inv.pension ? pensionBoxes(taxable).employer : 0;
-    return { subtotal, discount, tax, employer, total: round2(taxable + tax + employer) };
+    // The pensionable fee leaves out re-billed mileage and expenses (lines with an expenseId).
+    const work = round2(inv.items.filter((it) => !it.expenseId).reduce((s, it) => s + num(it.qty) * num(it.price), 0));
+    const fee = round2(Math.max(0, work - discount));
+    const employer = inv.pension ? pensionBoxes(fee).employer : 0;
+    return { subtotal, discount, tax, fee, employer, total: round2(taxable + tax + employer) };
   }
 
   function statusOf(inv) {
@@ -187,10 +190,12 @@
       pensionTier: '',       // employee tier %, '' = work it out from annualised pay
       pensionOtherPay: 0,    // other GP pensionable pay this year (e.g. salaried post)
       pensionOtherDays: 0,   // days of pensionable service in that post this year
+      vehicle: 'car',        // for HMRC mileage rates: car (or van), motorcycle, bicycle
     },
     clients: [],   // GP practices
     invoices: [],
     shifts: [],    // { id, clientId, date, start, end, breakMins, bankHoliday, note, invoiceId }
+    expenses: [],  // { id, kind: 'expense'|'mileage', date, category, note, amount, miles, rate, clientId, bill, receipt, invoiceId }
   });
 
   function normalize(data) {
@@ -201,6 +206,7 @@
       clients: Array.isArray(data.clients) ? data.clients : [],
       invoices: Array.isArray(data.invoices) ? data.invoices : [],
       shifts: Array.isArray(data.shifts) ? data.shifts : [],
+      expenses: Array.isArray(data.expenses) ? data.expenses : [],
     };
     const st = out.settings;
     if (!Array.isArray(st.bands)) st.bands = defaultBands();
@@ -279,7 +285,7 @@
     changed() { this.meta.changedAt = Date.now(); this.store(); },
     done() { this.meta.lastAt = Date.now(); this.meta.invoicesAt = state.invoices.length; delete this.meta.snoozeUntil; this.store(); },
     snooze() { this.meta.snoozeUntil = Date.now() + DAY_MS; this.store(); },
-    hasData: () => state.shifts.length > 0 || state.invoices.length > 0,
+    hasData: () => state.shifts.length > 0 || state.invoices.length > 0 || state.expenses.length > 0,
     due() {
       const m = this.meta, now = Date.now();
       if (HOSTED || !m.every || !this.hasData()) return false;    // hosted copies sync to the cloud already
@@ -332,6 +338,9 @@
       const months = {};
       state.shifts.forEach((sh) => { (months[sh.date.slice(0, 7)] = months[sh.date.slice(0, 7)] || []).push(sh); });
       Object.keys(months).forEach((k) => m.set('shifts_' + k, { shifts: months[k] }));
+      const expMonths = {};
+      state.expenses.forEach((e) => { (expMonths[e.date.slice(0, 7)] = expMonths[e.date.slice(0, 7)] || []).push(e); });
+      Object.keys(expMonths).forEach((k) => m.set('exp_' + k, { expenses: expMonths[k] }));
       return m;
     },
 
@@ -339,15 +348,17 @@
       let profile = {};
       const invoices = [];
       const shifts = [];
+      const expenses = [];
       docs.forEach((d) => {
         const body = d.data();
         if (d.id === 'profile') profile = body;
         else if (d.id.startsWith('inv_') && body && body.id) invoices.push(JSON.parse(JSON.stringify(body)));
         else if (d.id.startsWith('shifts_') && body && Array.isArray(body.shifts)) shifts.push(...JSON.parse(JSON.stringify(body.shifts)));
+        else if (d.id.startsWith('exp_') && body && Array.isArray(body.expenses)) expenses.push(...JSON.parse(JSON.stringify(body.expenses)));
       });
       // Newest first (by issue date, then number)
       invoices.sort((a, b) => (b.issueDate || '').localeCompare(a.issueDate || '') || (b.number || '').localeCompare(a.number || ''));
-      return normalize({ settings: JSON.parse(JSON.stringify(profile.settings || {})), clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices, shifts });
+      return normalize({ settings: JSON.parse(JSON.stringify(profile.settings || {})), clients: JSON.parse(JSON.stringify(profile.clients || [])), invoices, shifts, expenses });
     },
 
     async connect() {
@@ -373,7 +384,7 @@
       if (snap.empty) {
         // Nothing in the cloud yet: upload whatever is on this device.
         this.ready = true;
-        if (initial && (state.invoices.length || state.clients.length || state.shifts.length || state.settings.name)) this.schedule(0);
+        if (initial && (state.invoices.length || state.clients.length || state.shifts.length || state.expenses.length || state.settings.name)) this.schedule(0);
         else setStatus('saved');
         return;
       }
@@ -771,7 +782,7 @@
   }
 
   // One invoice for a practice from a set of sessions: a line per session and rate band.
-  function invoiceFromShifts(clientId, shifts) {
+  function invoiceFromShifts(clientId, shifts, exps) {
     const list = shifts.slice().sort(byTime);
     const inv = newInvoice();
     inv.clientId = clientId;
@@ -786,8 +797,11 @@
       });
       sh.invoiceId = inv.id;
     });
+    const extras = (exps || []).slice().sort((a, b) => a.date.localeCompare(b.date));
+    extras.forEach((e) => { inv.items.push(expenseLine(e)); e.invoiceId = inv.id; });
     if (!inv.items.length) inv.items.push({ description: '', qty: 1, price: 0 });
-    if (list.length) inv.period = { from: list[0].date, to: list[list.length - 1].date };
+    const dates = list.map((sh) => sh.date).concat(list.length ? [] : extras.map((e) => e.date)).sort();
+    if (dates.length) inv.period = { from: dates[0], to: dates[dates.length - 1] };
     save();
     return inv;
   }
@@ -822,6 +836,7 @@
     if (view === 'settings') return renderSettings(parts[1]);
     if (view === 'dashboard') return renderDashboard();
     if (view === 'pension') return renderPension(parts[1]);
+    if (view === 'expenses') return renderExpenses(parts.slice(1));
     if (view === 'invoices') return renderInvoices();
     return renderCalendar();
   }
@@ -938,6 +953,7 @@
           <span class="amt">${money(pr.amount)}</span>
         </button></li>`;
       }).join('')}</ul>` : '<p class="muted no-shifts">No sessions logged.</p>'}
+      ${dayExpenses(list)}
 
       ${state.clients.length ? `
       <div class="add-session">
@@ -957,6 +973,15 @@
       </div>` : `<div class="empty"><p>Add the practices you work for to start logging sessions.</p><button class="primary" data-go="#/clients/new">${icon('plus')}Add a practice</button></div>`}`;
 
     panel.querySelectorAll('[data-shift]').forEach((b) => b.onclick = () => { editShiftId = b.dataset.shift; drawDayPanel(); });
+    panel.querySelectorAll('[data-exp-go]').forEach((b) => b.onclick = () => { expReturn = '#/calendar'; go(b.dataset.expGo); });
+    panel.querySelectorAll('[data-quick-miles]').forEach((b) => b.onclick = () => {
+      const c = clientById(b.dataset.quickMiles);
+      const item = { id: uid(), kind: 'mileage', date: selDay, clientId: c.id, miles: num(c.miles), rate: num(c.mileageRate),
+        bill: !!num(c.mileageRate), note: '', invoiceId: null };
+      state.expenses.push(item);
+      save(); drawDayPanel(); drawMonthSummary();
+      toast(`${fmtMiles(item.miles)} logged · ${c.name}`, { label: 'Undo', onClick: () => { state.expenses = state.expenses.filter((x) => x !== item); save(); renderCalendar(); } });
+    });
     const sel = panel.querySelector('#sh-client');
     if (sel) sel.onchange = () => { if (!editing) lastClientId = sel.value; if (editShiftId !== null) updatePreview(); };
     panel.querySelectorAll('[data-preset]').forEach((b) => b.onclick = () => {
@@ -990,6 +1015,28 @@
     panel.querySelector('#sh-cancel').onclick = () => { editShiftId = null; drawDayPanel(); };
     const del = panel.querySelector('#sh-delete');
     if (del) del.onclick = () => removeWithUndo('shifts', editing, 'Session deleted', () => { editShiftId = null; renderCalendar(); });
+  }
+
+  // Mileage and costs logged on the selected day, with one-tap mileage for the practices worked at.
+  function dayExpenses(shifts) {
+    const mine = state.expenses.filter((e) => e.date === selDay);
+    const yr = mine.length ? expenseYear(taxYearOf(selDay)) : null;
+    const worked = [...new Set(shifts.map((sh) => sh.clientId))].map(clientById).filter(Boolean);
+    const quick = worked.filter((c) => num(c.miles) && !mine.some((e) => e.kind === 'mileage' && e.clientId === c.id));
+    if (!mine.length && !shifts.length) return '';
+    return `<div class="day-exp">
+      ${mine.length ? `<ul class="exp-chips">${mine.map((e) => {
+        const c = clientById(e.clientId);
+        return `<li><button class="exp-chip" data-exp-go="#/expenses/edit/${esc(e.id)}">
+          <span>${e.kind === 'mileage' ? 'Mileage ' + esc(fmtMiles(e.miles)) : esc(e.category)}${c ? ' · ' + esc(shortName(c)) : ''}</span>
+          <strong>${money(yr.byId.get(e.id))}</strong></button></li>`;
+      }).join('')}</ul>` : ''}
+      <div class="row exp-add">
+        ${quick.map((c) => `<button class="small" data-quick-miles="${esc(c.id)}">${icon('plus')}${esc(fmtMiles(c.miles))} to ${esc(shortName(c))}</button>`).join('')}
+        <button class="small" data-exp-go="#/expenses/new/mileage/${selDay}${worked[0] ? '/' + esc(worked[0].id) : ''}">${icon('plus')}Mileage</button>
+        <button class="small" data-exp-go="#/expenses/new/expense/${selDay}">${icon('plus')}Expense</button>
+      </div>
+    </div>`;
   }
 
   function shiftForm(sh, locked, holiday) {
@@ -1033,13 +1080,17 @@
     const el = app.querySelector('#month-sum');
     const inMonth = state.shifts.filter((sh) => sh.date.slice(0, 7) === calMonth);
     const monthName = dateOf(calMonth + '-01').toLocaleDateString(LOCALE, { month: 'long' });
-    if (!inMonth.length) { el.innerHTML = `<h3 class="sum-title">${esc(monthName)}</h3><p class="muted">No sessions this month yet.</p>`; return; }
+    const expMonth = state.expenses.filter((e) => e.date.slice(0, 7) === calMonth && billable(e));
+    if (!inMonth.length && !expMonth.length) { el.innerHTML = `<h3 class="sum-title">${esc(monthName)}</h3><p class="muted">No sessions this month yet.</p>`; return; }
     const rows = state.clients.map((c) => {
       const mine = inMonth.filter((sh) => sh.clientId === c.id);
       const open = mine.filter(unbilled);
+      const exps = expMonth.filter((e) => e.clientId === c.id);
+      const expAmt = round2(exps.reduce((a, e) => a + billAmount(e), 0));
       return { c, n: mine.length, hours: mine.reduce((a, sh) => a + priceShift(sh).hours, 0),
-        amount: mine.reduce((a, sh) => a + priceShift(sh).amount, 0), open, openAmt: open.reduce((a, sh) => a + priceShift(sh).amount, 0) };
-    }).filter((r) => r.n);
+        amount: mine.reduce((a, sh) => a + priceShift(sh).amount, 0), open, exps, expAmt,
+        openAmt: open.reduce((a, sh) => a + priceShift(sh).amount, 0) + expAmt };
+    }).filter((r) => r.n || r.exps.length);
     const tot = rows.reduce((a, r) => ({ n: a.n + r.n, hours: a.hours + r.hours, amount: a.amount + r.amount }), { n: 0, hours: 0, amount: 0 });
     el.innerHTML = `
       <h3 class="sum-title">${esc(monthName)}: ${fmtHours(tot.hours)} · ${money(tot.amount)}</h3>
@@ -1048,13 +1099,14 @@
         <tbody>${rows.map((r) => `<tr>
           <td><span class="dot" style="--c:${esc(r.c.color)}" aria-hidden="true"></span><strong>${esc(r.c.name)}</strong></td>
           <td class="num">${r.n}</td><td class="num">${fmtHours(r.hours)}</td><td class="num">${money(r.amount)}</td>
-          <td class="num">${r.open.length ? `<button class="primary small" data-bill="${esc(r.c.id)}">Invoice ${money(r.openAmt)}</button>` : '<span class="badge paid">Invoiced</span>'}</td>
+          <td class="num">${r.open.length || r.exps.length ? `<button class="primary small" data-bill="${esc(r.c.id)}">Invoice ${money(r.openAmt)}</button>${r.expAmt ? `<div class="muted sm">incl. ${money(r.expAmt)} mileage/expenses</div>` : ''}` : '<span class="badge paid">Invoiced</span>'}</td>
         </tr>`).join('')}</tbody>
       </table>`;
     el.querySelectorAll('[data-bill]').forEach((b) => b.onclick = () => {
       const open = inMonth.filter((sh) => sh.clientId === b.dataset.bill && unbilled(sh));
-      const inv = invoiceFromShifts(b.dataset.bill, open);
-      toast(`Invoice ${inv.number} created from ${open.length} session${open.length > 1 ? 's' : ''}`);
+      const exps = expMonth.filter((e) => e.clientId === b.dataset.bill);
+      const inv = invoiceFromShifts(b.dataset.bill, open, exps);
+      toast(`Invoice ${inv.number} created from ${open.length} session${open.length === 1 ? '' : 's'}${exps.length ? ` and ${exps.length} expense${exps.length > 1 ? 's' : ''}` : ''}`);
       go('#/invoice/' + inv.id);
     });
   }
@@ -1434,6 +1486,14 @@
           <label>Phone<input name="phone" type="tel" value="${esc(editing.phone)}"></label>
           <label style="grid-column:1/-1">Address<textarea name="address">${esc(editing.address)}</textarea></label>
           <fieldset class="rates-box" style="grid-column:1/-1">
+            <legend>Travel</legend>
+            <div class="grid">
+              <label>Round trip from home (miles)<input name="miles" type="number" inputmode="decimal" step="0.1" min="0" value="${esc(editing.miles || '')}" placeholder="For one-tap mileage"></label>
+              <label>Practice pays mileage (£/mile)<input name="mileageRate" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(editing.mileageRate || '')}" placeholder="Leave empty if not"></label>
+            </div>
+            <p class="muted sm">If the practice pays mileage, it’s added to their invoice.</p>
+          </fieldset>
+          <fieldset class="rates-box" style="grid-column:1/-1">
             <legend>NHS pension</legend>
             <label class="check"><input type="checkbox" name="pensionable" ${editing.pensionable !== false ? 'checked' : ''}> Pension work at this practice${st.pensionOn ? '' : ' <span class="muted">(once NHS pension is on in Settings)</span>'}</label>
             <div class="grid">
@@ -1471,7 +1531,7 @@
       const data = {
         name: el['name'].value.trim(), contact: el.contact.value.trim(), email: el.email.value.trim(),
         phone: el.phone.value.trim(), address: el.address.value.trim(), customRates: el.customRates.checked,
-        pensionable: el.pensionable.checked, odsCode: el.odsCode.value.trim().toUpperCase(), eaCode: el.eaCode.value.trim().toUpperCase(),
+        pensionable: el.pensionable.checked, miles: num(el.miles.value), mileageRate: num(el.mileageRate.value), odsCode: el.odsCode.value.trim().toUpperCase(), eaCode: el.eaCode.value.trim().toUpperCase(),
         rates: { standard: hasVal(el.r_standard.value) ? num(el.r_standard.value) : '', bands },
       };
       if (editing.id) Object.assign(editing, data);
@@ -1512,17 +1572,19 @@
   const class4 = (p) => Math.max(0, Math.min(p, TAX.c4Upper) - TAX.c4Lower) * TAX.c4Main + Math.max(0, p - TAX.c4Upper) * TAX.c4Upper2;
 
   // -> { earnings, basis, profit, incomeTax, ni, total, rate }  rate = share of each £ earned to put aside
-  function taxPlan(earnings) {
+  function taxPlan(earnings, y) {
     const s = state.settings;
     const basis = Math.max(earnings, num(s.taxExpected));
-    const profit = Math.max(0, basis - num(s.taxExpenses));
+    const logged = y == null ? 0 : expenseYear(y).allowable;
+    const expenses = round2(num(s.taxExpenses) + logged);
+    const profit = Math.max(0, basis - expenses);
     const salary = Math.max(0, num(s.taxSalary));
     const it = incomeTax(salary + profit) - incomeTax(salary);
     const ni = class4(profit);
     const estRate = basis > 0 ? (it + ni) / basis : 0;
     const override = hasVal(s.taxOverride) ? num(s.taxOverride) / 100 : null;
     const rate = override != null ? override : estRate;
-    return { earnings, basis, profit, incomeTax: it, ni, rate, override: override != null, total: round2(earnings * rate) };
+    return { earnings, basis, logged, expenses, profit, incomeTax: it, ni, rate, override: override != null, total: round2(earnings * rate) };
   }
 
   // ---------- Dashboard ----------
@@ -1583,9 +1645,9 @@
     const sums = { unbilled: 0, draft: 0, sent: 0, paid: 0 };
     inYear.forEach((e) => { sums[e.cat] += e.amount; });
     const earned = CATS.reduce((a, c) => a + sums[c.key], 0);
-    const plan = taxPlan(earned);
+    const plan = taxPlan(earned, dashYear);
     const s = state.settings;
-    const taxSetUp = num(s.taxSalary) > 0 || num(s.taxExpenses) > 0 || num(s.taxExpected) > 0 || hasVal(s.taxOverride);
+    const taxSetUp = num(s.taxSalary) > 0 || num(s.taxExpenses) > 0 || plan.logged > 0 || num(s.taxExpected) > 0 || hasVal(s.taxOverride);
     const t = today();
     const overdue = inYear.filter((e) => e.inv && statusOf(e.inv) === 'overdue').reduce((a, e) => a + e.amount, 0);
 
@@ -1636,7 +1698,7 @@
           <div class="rate-big"><span class="muted">Set aside</span><strong>${pct(plan.rate)}</strong><span class="muted">of every £ you invoice</span></div>
           <dl class="tax-lines">
             <div><dt>Locum income${plan.basis > earned ? ' (expected)' : ''}</dt><dd>${money(plan.basis)}</dd></div>
-            <div><dt>Less expenses</dt><dd>−${money(Math.min(num(s.taxExpenses), plan.basis))}</dd></div>
+            <div><dt>Less expenses${plan.logged ? ` (<a href="#" data-go="#/expenses">${money(plan.logged)} logged</a>${num(s.taxExpenses) ? ` + ${money(num(s.taxExpenses))} other` : ''})` : ''}</dt><dd>−${money(Math.min(plan.expenses, plan.basis))}</dd></div>
             <div><dt>Taxable profit</dt><dd>${money(plan.profit)}</dd></div>
             <div><dt>Salary (taxed through PAYE)</dt><dd>${money(num(s.taxSalary))}</dd></div>
             <div><dt>Extra income tax</dt><dd>${money(plan.incomeTax)}</dd></div>
@@ -1669,11 +1731,11 @@
           <thead><tr><th>Tax year</th><th class="num">Earned</th><th class="num">Rate</th><th class="num">Set aside</th></tr></thead>
           <tbody>${years.slice().reverse().map((y) => {
             const e = all.filter((x) => taxYearOf(x.date) === y).reduce((a, x) => a + x.amount, 0);
-            const p = taxPlan(e);
+            const p = taxPlan(e, y);
             return `<tr class="${y === dashYear ? 'cur' : ''}"><td>${tyLabel(y)}</td><td class="num">${money(e)}</td><td class="num">${pct(p.rate)}</td><td class="num"><strong>${money(p.total)}</strong></td></tr>`;
           }).join('')}</tbody>
         </table>
-        <p class="muted small-note">Other years use this year’s salary and expenses.</p>
+        <p class="muted small-note">Other years use this year’s salary and other expenses, plus what you logged in that year.</p>
       </section>`;
 
     app.querySelector('#ty-prev').onclick = () => { dashYear--; renderDashboard(); };
@@ -1847,7 +1909,7 @@
     const periods = dates.length ? periodsOf(dates)
       : [{ from: (inv.period && inv.period.from) || inv.issueDate, to: (inv.period && inv.period.to) || inv.issueDate }];
     const last = periods[periods.length - 1].to;
-    return Object.assign(pensionBoxes(t.subtotal - t.discount), {
+    return Object.assign(pensionBoxes(t.fee), {
       inv, client: clientById(inv.clientId), periods, last,
       month: periods[0].from.slice(0, 7),
       deadline: addDays(last, 70), // the 10-week rule
@@ -2165,6 +2227,244 @@
     if (fb) fb.onclick = () => downloadPdf(fb, () => formBPdf(penMonth), `Form-B-${penMonth}.pdf`);
   }
 
+  // ---------- Expenses and mileage ----------
+  // Costs are allowable against tax in the tax year they fall in. Mileage uses HMRC's approved
+  // mileage allowance payments (AMAP): for a car or van, 45p a mile for the first 10,000 business
+  // miles in the tax year and 25p after; motorcycles 24p; bicycles 20p.
+
+  const EXP_CATS = [
+    'Indemnity / medical defence', 'GMC, BMA and professional fees', 'Training, courses and CPD',
+    'Equipment and medical supplies', 'Parking, tolls and fares', 'Phone and internet', 'Accountancy',
+    'Locum chambers or agency fees', 'Use of home as office', 'Other',
+  ];
+  const AMAP = { car: { label: 'Car or van', first: 0.45, after: 0.25 }, motorcycle: { label: 'Motorcycle', first: 0.24, after: 0.24 },
+    bicycle: { label: 'Bicycle', first: 0.20, after: 0.20 } };
+  const AMAP_LIMIT = 10000;
+
+  const expInvoice = (e) => (e.invoiceId ? invoiceById(e.invoiceId) : null);
+  const billAmount = (e) => round2(e.kind === 'mileage' ? num(e.miles) * num(e.rate) : num(e.amount));
+  const billable = (e) => !!(e.bill && e.clientId && clientById(e.clientId) && !expInvoice(e) && billAmount(e) > 0);
+  const fmtMiles = (m) => (Math.round(num(m) * 10) / 10).toLocaleString(LOCALE, { maximumFractionDigits: 1 }) + ' mi';
+
+  function expenseLine(e) {
+    if (e.kind === 'mileage') {
+      return { description: `Mileage ${fmtDay(e.date)}${e.note ? ': ' + e.note : ''}`, qty: num(e.miles), price: num(e.rate), expenseId: e.id };
+    }
+    return { description: `${e.category}${e.note ? ': ' + e.note : ''} (${fmtDay(e.date)})`, qty: 1, price: num(e.amount), expenseId: e.id };
+  }
+
+  // -> { entries, cost, miles, mileage, allowable, billed, byId: Map(id -> tax value), byCat }
+  function expenseYear(y) {
+    const v = AMAP[state.settings.vehicle] || AMAP.car;
+    const entries = state.expenses.filter((e) => taxYearOf(e.date) === y).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+    const byId = new Map();
+    const byCat = {};
+    let miles = 0, mileage = 0, cost = 0, billed = 0;
+    entries.forEach((e) => {
+      let value;
+      if (e.kind === 'mileage') {
+        const m = Math.max(0, num(e.miles));
+        const atFirst = Math.max(0, Math.min(m, AMAP_LIMIT - miles));
+        value = round2(atFirst * v.first + (m - atFirst) * v.after);
+        miles += m; mileage += value;
+      } else {
+        value = round2(Math.max(0, num(e.amount)));
+        cost += value;
+        byCat[e.category] = (byCat[e.category] || 0) + value;
+      }
+      if (e.bill && e.clientId) billed += billAmount(e);
+      byId.set(e.id, value);
+    });
+    return { entries, cost: round2(cost), miles, mileage: round2(mileage), allowable: round2(cost + mileage), billed: round2(billed), byId, byCat, vehicle: v };
+  }
+
+  let expYear = taxYearOf(today());
+  let expReturn = '#/expenses'; // where the form's Back and Save go: the list, or the calendar
+
+  function renderExpenses(parts) {
+    if (parts[0] === 'new' || parts[0] === 'edit') return renderExpenseForm(parts);
+    expReturn = '#/expenses';
+    const y = expYear;
+    const yr = expenseYear(y);
+    const years = [...new Set(state.expenses.map((e) => taxYearOf(e.date)).concat(taxYearOf(today())))].sort((a, b) => a - b);
+    const months = [...new Set(yr.entries.map((e) => e.date.slice(0, 7)))].sort().reverse();
+    const v = yr.vehicle;
+
+    app.innerHTML = `
+      <div class="dash-head">
+        <div class="year-pick" role="group" aria-label="Tax year">
+          <button class="icon-btn" id="ey-prev" aria-label="Previous tax year">${icon('back')}</button>
+          <h2>Tax year ${tyLabel(y)}</h2>
+          <button class="icon-btn flip" id="ey-next" aria-label="Next tax year">${icon('back')}</button>
+        </div>
+        <div class="row">
+          <button data-go="#/expenses/new/mileage">${icon('plus')}Mileage</button>
+          <button class="primary" data-go="#/expenses/new/expense">${icon('plus')}Expense</button>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="label">Expenses</div><div class="value">${money(yr.cost)}</div></div>
+        <div class="stat"><div class="label">Mileage (${esc(fmtMiles(yr.miles))})</div><div class="value">${money(yr.mileage)}</div></div>
+        <div class="stat"><div class="label">Allowable for tax</div><div class="value">${money(yr.allowable)}</div></div>
+        <div class="stat"><div class="label">Billed to practices</div><div class="value">${money(yr.billed)}</div></div>
+      </div>
+
+      <section class="card">
+        ${yr.entries.length ? months.map((ym) => {
+          const list = yr.entries.filter((e) => e.date.slice(0, 7) === ym).slice().reverse();
+          return `<h3 class="sum-title">${esc(monthLong(ym))}</h3>
+          <table class="list exp-list"><tbody>${list.map((e) => {
+            const c = clientById(e.clientId), inv = expInvoice(e);
+            const what = e.kind === 'mileage' ? `Mileage · ${esc(fmtMiles(e.miles))}` : esc(e.category);
+            return `<tr class="clickable" data-exp="${esc(e.id)}" tabindex="0" role="link" aria-label="${esc(fmtDate(e.date))}, ${what}, ${esc(money(yr.byId.get(e.id)))}">
+              <td class="exp-date">${esc(fmtDay(e.date))}</td>
+              <td><strong>${what}</strong>${e.note ? `<div class="muted sm">${esc(e.note)}</div>` : ''}</td>
+              <td>${c ? `<span class="dot" style="--c:${esc(c.color)}" aria-hidden="true"></span>${esc(c.name)}` : ''}
+                ${inv ? `<div class="muted sm">Billed on ${esc(inv.number)}</div>` : e.bill && c ? '<div class="muted sm">To bill</div>' : ''}</td>
+              <td class="num"><strong>${money(yr.byId.get(e.id))}</strong>${e.kind === 'expense' && !e.receipt ? '<div class="muted sm">No receipt</div>' : ''}</td>
+            </tr>`;
+          }).join('')}</tbody></table>`;
+        }).join('') : `<div class="empty"><p>No expenses or mileage logged for ${tyLabel(y)}.</p>
+          <p class="muted">Log mileage straight from a day on the calendar, or add costs here: indemnity, GMC and BMA fees, courses, parking.</p></div>`}
+      </section>
+
+      ${yr.entries.length ? `<section class="card">
+        <h3 style="margin-top:0">For your tax return</h3>
+        <dl class="tax-lines">
+          ${Object.keys(yr.byCat).sort().map((k) => `<div><dt>${esc(k)}</dt><dd>${money(yr.byCat[k])}</dd></div>`).join('')}
+          <div><dt>Mileage: ${esc(fmtMiles(yr.miles))} (${esc(v.label.toLowerCase())}, HMRC rates)</dt><dd>${money(yr.mileage)}</dd></div>
+          <div class="grand"><dt>Total allowable</dt><dd>${money(yr.allowable)}</dd></div>
+        </dl>
+        <p class="muted small-note">Mileage is valued at ${Math.round(v.first * 100)}p a mile${v.first !== v.after ? ` for the first 10,000 miles in the tax year, then ${Math.round(v.after * 100)}p` : ''}. Claiming mileage replaces the actual running costs of the vehicle. Travel from home to a practice counts as business travel for most locums, but check with your accountant. Mileage and expenses a practice pays you back are income too: they’re already in your invoices.</p>
+        <div class="row"><button id="exp-csv">${icon('download')}<span>Export ${tyLabel(y)} as CSV</span></button>
+          <button class="small" data-go="#/settings/tax">Vehicle and tax settings</button></div>
+      </section>` : ''}`;
+
+    app.querySelector('#ey-prev').onclick = () => { expYear--; renderExpenses([]); };
+    app.querySelector('#ey-next').onclick = () => { expYear++; renderExpenses([]); };
+    app.querySelectorAll('tr[data-exp]').forEach((tr) => tr.onclick = () => go('#/expenses/edit/' + tr.dataset.exp));
+    const csv = app.querySelector('#exp-csv');
+    if (csv) csv.onclick = () => {
+      const q = (x) => `"${String(x == null ? '' : x).replace(/"/g, '""')}"`;
+      const rows = [['Date', 'Type', 'Category', 'Details', 'Practice', 'Miles', 'Amount paid (£)', 'Allowable for tax (£)', 'Billed to practice (£)', 'Invoice', 'Receipt kept']];
+      yr.entries.forEach((e) => {
+        const c = clientById(e.clientId), inv = expInvoice(e);
+        rows.push([e.date, e.kind === 'mileage' ? 'Mileage' : 'Expense', e.kind === 'mileage' ? 'Mileage' : e.category, e.note, c ? c.name : '',
+          e.kind === 'mileage' ? num(e.miles) : '', e.kind === 'mileage' ? '' : num(e.amount).toFixed(2), yr.byId.get(e.id).toFixed(2),
+          e.bill && c ? billAmount(e).toFixed(2) : '', inv ? inv.number : '', e.kind === 'mileage' ? '' : e.receipt ? 'Yes' : 'No']);
+      });
+      saveFile(`expenses-${tyLabel(y).replace('/', '-')}.csv`, rows.map((r) => r.map(q).join(',')).join('\r\n') + '\r\n', 'text/csv');
+    };
+  }
+
+  // #/expenses/new/<kind>[/<date>[/<practice id>]]  or  #/expenses/edit/<id>
+  function renderExpenseForm(parts) {
+    const editing = parts[0] === 'edit' ? state.expenses.find((e) => e.id === parts[1]) : null;
+    if (parts[0] === 'edit' && !editing) return go('#/expenses');
+    const c0 = editing ? clientById(editing.clientId) : clientById(parts[3] || '');
+    const e = editing || {
+      kind: parts[1] === 'mileage' ? 'mileage' : 'expense', date: /^\d{4}-\d\d-\d\d$/.test(parts[2] || '') ? parts[2] : today(),
+      category: EXP_CATS[0], note: '', amount: '', miles: c0 && num(c0.miles) ? num(c0.miles) : '',
+      rate: c0 && num(c0.mileageRate) ? num(c0.mileageRate) : '', clientId: c0 ? c0.id : '',
+      bill: !!(c0 && num(c0.mileageRate) && parts[1] === 'mileage'), receipt: true,
+    };
+    const inv = editing ? expInvoice(editing) : null;
+    const dis = inv ? 'disabled' : '';
+    const back = () => go(expReturn);
+
+    app.innerHTML = `
+      <div class="row between" style="margin-bottom:16px">
+        <button class="link" id="back">${icon('back')}${expReturn === '#/calendar' ? 'Calendar' : 'Expenses'}</button>
+      </div>
+      <div class="card">
+        <h3 style="margin-top:0">${editing ? (inv ? 'Billed ' : 'Edit ') : 'Add '}${e.kind === 'mileage' ? 'mileage' : 'expense'}</h3>
+        <form id="exp-form" class="grid">
+          ${editing ? '' : `<div class="seg" role="radiogroup" aria-label="Type" style="grid-column:1/-1">
+            <label><input type="radio" name="kind" value="mileage" ${e.kind === 'mileage' ? 'checked' : ''}><span>Mileage</span></label>
+            <label><input type="radio" name="kind" value="expense" ${e.kind === 'expense' ? 'checked' : ''}><span>Expense</span></label>
+          </div>`}
+          <label>Date<input type="date" name="date" value="${esc(e.date)}" required ${dis}></label>
+          <label>Practice${e.kind === 'mileage' ? '' : ' (optional)'}
+            <select name="clientId" ${dis}><option value="">${e.kind === 'mileage' ? 'Other journey' : 'None'}</option>
+              ${state.clients.map((c) => `<option value="${esc(c.id)}" ${c.id === e.clientId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}
+            </select></label>
+          ${e.kind === 'mileage' ? `
+            <label>Miles<input name="miles" type="number" inputmode="decimal" step="0.1" min="0" value="${esc(e.miles)}" required placeholder="Round trip" ${dis}></label>
+            <label>Journey (optional)<input name="note" value="${esc(e.note)}" placeholder="e.g. Home to surgery and back, home visits" ${dis}></label>`
+          : `
+            <label>Category<select name="category" ${dis}>${EXP_CATS.concat(EXP_CATS.includes(e.category) ? [] : [e.category]).map((k) => `<option ${k === e.category ? 'selected' : ''}>${esc(k)}</option>`).join('')}</select></label>
+            <label>Amount (£)<input name="amount" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(e.amount)}" required ${dis}></label>
+            <label style="grid-column:1/-1">Details (optional)<input name="note" value="${esc(e.note)}" placeholder="e.g. MDU annual subscription, RCGP course" ${dis}></label>
+            <label class="check"><input type="checkbox" name="receipt" ${e.receipt ? 'checked' : ''} ${dis}> I’ve kept the receipt</label>`}
+          <fieldset class="rates-box" style="grid-column:1/-1" ${e.clientId ? '' : 'hidden'} id="bill-box">
+            <legend>Bill the practice</legend>
+            <label class="check"><input type="checkbox" name="bill" ${e.bill ? 'checked' : ''} ${dis}> Add to this practice’s next invoice</label>
+            ${e.kind === 'mileage' ? `<label class="rate-in" ${e.bill ? '' : 'hidden'}>Rate the practice pays (£/mile)<input name="rate" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(e.rate)}" ${dis}></label>` : ''}
+            <p class="muted sm" id="bill-preview" aria-live="polite"></p>
+          </fieldset>
+          ${inv ? `<p class="muted" style="grid-column:1/-1">This is on invoice ${esc(inv.number)}. Delete that invoice to change it.</p>
+            <div class="row" style="grid-column:1/-1"><button type="button" data-go="#/invoice/${esc(inv.id)}">Open ${esc(inv.number)}</button></div>`
+          : `<div class="row" style="grid-column:1/-1">
+            <button class="primary" type="submit">${editing ? 'Save changes' : 'Add'}</button>
+            <button type="button" id="cancel">Cancel</button>
+            ${editing ? `<button type="button" class="danger" id="delete" style="margin-left:auto">${icon('trash')}Delete</button>` : ''}
+          </div>`}
+        </form>
+      </div>`;
+
+    const f = app.querySelector('#exp-form');
+    const el = f.elements;
+    app.querySelector('#back').onclick = back;
+    const cancel = app.querySelector('#cancel');
+    if (cancel) cancel.onclick = back;
+    // Switching type keeps what's been typed in common fields.
+    f.querySelectorAll('[name=kind]').forEach((r) => r.onchange = () => {
+      const clientId = el.clientId.value;
+      go(`#/expenses/new/${r.value}/${el.date.value || today()}${clientId ? '/' + clientId : ''}`);
+    });
+    const preview = () => {
+      const out = app.querySelector('#bill-preview');
+      const rateIn = f.querySelector('.rate-in');
+      if (rateIn) rateIn.hidden = !el.bill.checked;
+      out.textContent = el.bill.checked ? 'Adds ' + money(billAmount({ kind: e.kind, miles: el.miles && el.miles.value, rate: el.rate && el.rate.value, amount: el.amount && el.amount.value })) + ' to the invoice.' : '';
+    };
+    el.clientId.onchange = () => {
+      const c = clientById(el.clientId.value);
+      app.querySelector('#bill-box').hidden = !c;
+      if (c && e.kind === 'mileage') {
+        if (!num(el.miles.value) && num(c.miles)) el.miles.value = num(c.miles);
+        el.rate.value = num(c.mileageRate) ? num(c.mileageRate) : '';
+        el.bill.checked = !!num(c.mileageRate);
+      }
+      preview();
+    };
+    f.addEventListener('input', preview);
+    preview();
+    f.onsubmit = (ev) => {
+      ev.preventDefault();
+      const data = {
+        kind: e.kind, date: el.date.value || today(), clientId: el.clientId.value, note: el.note.value.trim(),
+        bill: !!(el.clientId.value && el.bill.checked),
+      };
+      if (e.kind === 'mileage') Object.assign(data, { miles: num(el.miles.value), rate: num(el.rate.value) });
+      else Object.assign(data, { category: el.category.value, amount: round2(num(el.amount.value)), receipt: el.receipt.checked });
+      if (editing) { Object.assign(editing, data); save(); toast('Saved'); }
+      else {
+        const item = Object.assign({ id: uid(), invoiceId: null }, data);
+        state.expenses.push(item);
+        save();
+        toast(e.kind === 'mileage' ? `${fmtMiles(item.miles)} logged` : 'Expense added', {
+          label: 'Undo', onClick: () => { state.expenses = state.expenses.filter((x) => x !== item); save(); route(); },
+        });
+      }
+      expYear = taxYearOf(data.date);
+      back();
+    };
+    const del = app.querySelector('#delete');
+    if (del) del.onclick = () => removeWithUndo('expenses', editing, 'Deleted', () => go('#/expenses'));
+  }
+
   // ---------- Settings ----------
 
   function renderSettings(section) {
@@ -2238,7 +2538,8 @@
           <p class="muted">Used on the Dashboard to work out how much of each invoice to put aside for your self assessment bill. Your salary is taxed through PAYE, so locum income is taxed at the rates above it.</p>
           <div class="grid">
             ${field('taxSalary', 'Yearly salary before tax (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="0"')}
-            ${field('taxExpenses', 'Yearly locum expenses (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="e.g. indemnity, GMC, BMA, travel"')}
+            ${field('taxExpenses', 'Other yearly expenses you don’t log (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Logged expenses and mileage are added"')}
+            <label>Vehicle for mileage<select name="vehicle">${Object.keys(AMAP).map((k) => `<option value="${k}" ${k === (s.vehicle || 'car') ? 'selected' : ''}>${AMAP[k].label}</option>`).join('')}</select></label>
             ${field('taxExpected', 'Expected locum income this year (£, optional)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Leave empty to use what you log"')}
             ${field('taxOverride', 'Fixed set-aside rate (%, optional)', 'number', 'inputmode="decimal" step="0.1" min="0" max="100" placeholder="Leave empty to estimate"')}
           </div>
@@ -2319,6 +2620,7 @@
       ['rate', 'paymentTerms', 'taxRate', 'taxSalary', 'taxExpenses', 'taxExpected', 'pensionOtherPay'].forEach((k) => { s[k] = num(el[k].value); });
       s.pensionOtherDays = Math.min(366, Math.max(0, Math.round(num(el.pensionOtherDays.value))));
       s.niNumber = s.niNumber.toUpperCase();
+      s.vehicle = AMAP[el.vehicle.value] ? el.vehicle.value : 'car';
       s.pensionTier = el.pensionTier.value === '' ? '' : num(el.pensionTier.value);
       const turnedOn = el.pensionOn.checked && !s.pensionOn;
       s.pensionOn = el.pensionOn.checked;
@@ -2371,7 +2673,7 @@
     };
     app.querySelector('#reset').onclick = async () => {
       const where = cloud.col ? 'everywhere (this device and the cloud)' : 'from this browser';
-      if (!await ask(`Erase all sessions, invoices, practices and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
+      if (!await ask(`Erase all sessions, expenses, invoices, practices and settings ${where}? This cannot be undone.`, 'Erase all', true)) return;
       state = defaultState();
       save(); go('#/calendar');
     };
