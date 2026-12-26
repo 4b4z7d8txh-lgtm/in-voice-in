@@ -5,6 +5,11 @@
  * Green only for "paid", red only for danger and overdue. 4/8px spacing rhythm.
  */
 
+@font-face { font-family: 'Figtree'; font-style: normal; font-weight: 400; font-display: swap; src: url('vendor/fonts/figtree-400.woff2') format('woff2'); }
+@font-face { font-family: 'Figtree'; font-style: normal; font-weight: 500; font-display: swap; src: url('vendor/fonts/figtree-500.woff2') format('woff2'); }
+@font-face { font-family: 'Figtree'; font-style: normal; font-weight: 600; font-display: swap; src: url('vendor/fonts/figtree-600.woff2') format('woff2'); }
+@font-face { font-family: 'Figtree'; font-style: normal; font-weight: 700; font-display: swap; src: url('vendor/fonts/figtree-700.woff2') format('woff2'); }
+
 /* ---------- Tokens ---------- */
 :root {
   color-scheme: light;
@@ -524,6 +529,9 @@ h4.sub { margin: 24px 0 4px; font-size: 15px; }
 .pension-intro p { max-width: 62ch; }
 .note-box.warn { background: var(--badge-over); color: var(--badge-over-t); }
 .note-box a { color: inherit; font-weight: 600; }
+.note-box p { margin: 4px 0 10px; }
+#expected-form input { flex: 1 1 160px; min-width: 0; }
+.forma-dates + .forma-dates { margin-top: 4px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .02em; }
 .forma { padding: 14px 0; border-top: 1px solid var(--border); }
 .forma:first-of-type { border-top: none; padding-top: 4px; }
