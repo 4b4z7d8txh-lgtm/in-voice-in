@@ -1,6 +1,6 @@
-/* Locum GP Invoice: invoicing for locum GPs.
+/* Locum GP: invoicing for locum GPs.
  * Log sessions on a calendar, price them by time-of-day rate bands, invoice practices monthly.
- * Data is cached in the browser (localStorage). When the page is hosted as a Claude artifact,
+ * Data is kept in the browser: localStorage, with a second copy in IndexedDB. When the page is hosted as a Claude artifact,
  * it is also synced to private per-user cloud storage, so it follows you between devices. */
 (function () {
   'use strict';
@@ -9,6 +9,8 @@
   const app = document.getElementById('app');
   const HOSTED = !!(window.claude && typeof window.claude.use === 'function');
   const TOUCH = window.matchMedia && matchMedia('(pointer: coarse)').matches;
+  // iPhone or iPad, in a browser tab rather than opened from the Home Screen.
+  const IOS_TAB = 'standalone' in navigator && !navigator.standalone && TOUCH;
 
   // The top bar is fixed, so the page is padded by its real height (it wraps on narrow screens).
   const topbar = document.querySelector('.topbar');
@@ -99,6 +101,7 @@
     '2025-01-01', '2025-04-18', '2025-04-21', '2025-05-05', '2025-05-26', '2025-08-25', '2025-12-25', '2025-12-26',
     '2026-01-01', '2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-25', '2026-12-28',
     '2027-01-01', '2027-03-26', '2027-03-29', '2027-05-03', '2027-05-31', '2027-08-30', '2027-12-27', '2027-12-28',
+    '2028-01-03', '2028-04-14', '2028-04-17', '2028-05-01', '2028-05-29', '2028-08-28', '2028-12-25', '2028-12-26',
   ]);
 
   // ---------- Rates: split a session across time bands ----------
@@ -251,20 +254,106 @@
   const hasPayment = (s) => !!(s.bankName || s.accountName || s.sortCode || s.accountNumber);
   const fmtSortCode = (v) => String(v || '').replace(/\D/g, '').slice(0, 6).replace(/(\d\d)(?=\d)/g, '$1-');
 
+  // Each saved copy carries the time it was written, so the newer of the two copies wins.
+  let savedAt = 0;
+  const stamped = () => JSON.stringify(Object.assign({ savedAt }, state));
+
   function loadLocal() {
+    let raw = null;
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      return raw ? normalize(JSON.parse(raw)) : defaultState();
+      raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      const data = JSON.parse(raw);
+      const loaded = normalize(data);
+      savedAt = num(data.savedAt) || 1; // 1: saved by a version without the time stamp
+      return loaded;
     } catch (e) {
+      // Unreadable: keep what was there, so the next save doesn't destroy it.
+      if (raw) try { localStorage.setItem(STORAGE_KEY + ':unreadable', raw); } catch (e2) { /* no room */ }
       return defaultState();
     }
   }
 
   let state = loadLocal();
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* keep migrated data */ }
+
+  function saveLocal() {
+    try { localStorage.setItem(STORAGE_KEY, stamped()); return true; } catch (e) { return false; }
+  }
+
+  // Second copy, in IndexedDB. If localStorage is emptied or damaged, the app starts from this one.
+  // A phone can still clear both, so this doesn't replace a backup file.
+  const mirror = {
+    db: null,
+    open() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open('in-voice-in', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('state');
+        req.onsuccess = () => {
+          req.result.onversionchange = () => { req.result.close(); this.db = null; };
+          resolve(req.result);
+        };
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('blocked'));
+      });
+    },
+    read(db) {
+      return new Promise((resolve, reject) => {
+        const req = db.transaction('state').objectStore('state').get('current');
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    },
+    write(json) {
+      if (!this.db) return Promise.resolve(false);
+      return new Promise((resolve) => {
+        try {
+          const tx = this.db.transaction('state', 'readwrite');
+          tx.objectStore('state').put(json, 'current');
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = tx.onabort = () => resolve(false);
+        } catch (e) { resolve(false); }
+      });
+    },
+    // Runs once, before the first screen is drawn. Resolves true if this copy was the one to use.
+    async start() {
+      if (HOSTED || !window.indexedDB) return false;
+      const work = (async () => {
+        const db = await this.open();
+        return { db, json: await this.read(db) };
+      })();
+      const late = new Promise((resolve) => setTimeout(() => resolve(null), 3000)); // never hold the app up
+      const got = await Promise.race([work, late]).catch(() => null);
+      if (!got) return false;
+      this.db = got.db;
+      let used = false;
+      try {
+        const data = got.json ? JSON.parse(got.json) : null;
+        if (data && num(data.savedAt) > savedAt) {
+          state = normalize(data);
+          savedAt = num(data.savedAt);
+          used = true;
+        }
+      } catch (e) { /* damaged copy: replaced below */ }
+      if (savedAt) { saveLocal(); this.write(stamped()); }
+      return used;
+    },
+  };
+
+  // Ask the browser not to clear this app's data to free up space. It may say no.
+  let keepAsked = false;
+  function askToKeep() {
+    if (keepAsked || HOSTED || !backup.hasData() || !(navigator.storage && navigator.storage.persist)) return;
+    keepAsked = true;
+    navigator.storage.persist().catch(() => {});
+  }
 
   function save() {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* storage unavailable */ }
+    savedAt = Math.max(Date.now(), savedAt + 1);
+    const local = saveLocal();
+    mirror.write(stamped()).then((copied) => {
+      if (!local && !copied && !HOSTED) toast('Couldn’t save on this device. Export a backup from Settings now.');
+    });
+    askToKeep();
     backup.changed();
     backupNudge();
     cloud.schedule();
@@ -295,7 +384,7 @@
       return now - m.lastAt >= m.every * DAY_MS || state.invoices.length > (m.invoicesAt || 0);
     },
     async run() {
-      const ok = await saveFile(`locum-gp-invoice-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
+      const ok = await saveFile(`locum-gp-backup-${today()}.json`, JSON.stringify(state, null, 2), 'application/json');
       if (ok) { this.done(); toast('Backup saved'); }
       return ok;
     },
@@ -390,7 +479,7 @@
       }
       state = this.stateFromDocs(snap.docs);
       this.synced = new Map(snap.docs.map((d) => [d.id, JSON.stringify(d.data())]));
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+      saveLocal();
       this.ready = true;
       setStatus('saved');
       route();
@@ -603,10 +692,11 @@
   let pdfLib = null;
   function loadPdfLib() {
     if (window.jspdf) return Promise.resolve(window.jspdf.jsPDF);
-    const sources = [
+    // Bundled with the app, so PDFs work offline and nothing is fetched from another site.
+    const sources = ['vendor/jspdf.umd.min.js'].concat(!HOSTED ? [] : [
       'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js',
       'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
-    ];
+    ]);
     const tryLoad = (i) => new Promise((resolve, reject) => {
       if (i >= sources.length) return reject(new Error('the PDF library couldn’t be loaded. Check your connection.'));
       const s = document.createElement('script');
@@ -882,7 +972,7 @@
     // Status colours: invoiced = faded green; not invoiced from a past month = red (should have been invoiced).
     const late = (sh) => unbilled(sh) && sh.date.slice(0, 7) < t.slice(0, 7);
     const chipCls = (sh) => (shiftInvoice(sh) ? 'billed' : late(sh) ? 'late' : '');
-    const setupLeft = onboardingSteps().some((st) => !st.done);
+    const setupLeft = onboardingSteps().some((st) => !st.done && !st.optional);
 
     app.innerHTML = `
       ${setupLeft ? `<div class="card">${onboarding()}</div>` : ''}
@@ -1179,6 +1269,7 @@
       { done: !!(s.name && s.gmc), label: 'Your details', hint: 'Name, GMC number, address and bank details for payment.', go: '#/settings' },
       { done: !!s.ratesChecked, label: 'Set your hourly rates', hint: 'Standard rate, plus evening and weekend rates.', go: '#/settings' },
       { done: state.clients.length > 0, label: 'Add a practice', hint: 'The surgeries you do locum work for.', go: '#/clients/new' },
+      { done: num(s.taxExpected) > 0 || hasVal(s.taxOverride), optional: true, label: 'Your expected income', hint: 'A rough figure for this tax year, so the app can work out what to put aside for tax.', go: '#/settings/tax' },
       { done: state.shifts.length > 0, label: 'Log your first session', hint: 'Tap a day on the calendar, then Morning, Afternoon…', go: '' },
     ];
   }
@@ -1574,7 +1665,8 @@
   // -> { earnings, basis, profit, incomeTax, ni, total, rate }  rate = share of each £ earned to put aside
   function taxPlan(earnings, y) {
     const s = state.settings;
-    const basis = Math.max(earnings, num(s.taxExpected));
+    // Expected income is for the current tax year. Finished years use what was logged.
+    const basis = Math.max(earnings, y == null || y >= taxYearOf(today()) ? num(s.taxExpected) : 0);
     const logged = y == null ? 0 : expenseYear(y).allowable;
     const expenses = round2(num(s.taxExpenses) + logged);
     const profit = Math.max(0, basis - expenses);
@@ -1648,8 +1740,13 @@
     const plan = taxPlan(earned, dashYear);
     const s = state.settings;
     const taxSetUp = num(s.taxSalary) > 0 || num(s.taxExpenses) > 0 || plan.logged > 0 || num(s.taxExpected) > 0 || hasVal(s.taxOverride);
+    // Part-way through the year, a rate worked out from the income so far is too low (often 0%).
+    const needExpected = dashYear === taxYearOf(today()) && !num(s.taxExpected) && !plan.override;
+    const noRate = needExpected && plan.rate === 0;
     const t = today();
     const overdue = inYear.filter((e) => e.inv && statusOf(e.inv) === 'overdue').reduce((a, e) => a + e.amount, 0);
+
+    const aside = (v) => (noRate ? '–' : money(v));
 
     app.innerHTML = `
       <div class="dash-head">
@@ -1665,7 +1762,7 @@
         <div class="stat"><div class="label">Earned (logged)</div><div class="value">${money(earned)}</div></div>
         <div class="stat"><div class="label">Paid</div><div class="value">${money(sums.paid)}</div></div>
         <div class="stat ${overdue > 0 ? 'overdue' : ''}"><div class="label">Awaiting payment</div><div class="value">${money(sums.sent)}</div></div>
-        <div class="stat"><div class="label">Tax to set aside</div><div class="value">${money(plan.total)}</div></div>
+        <div class="stat"><div class="label">Tax to set aside</div><div class="value">${noRate ? '<a href="#h-tax" id="to-expected">Not worked out</a>' : money(plan.total)}</div></div>
       </div>
 
       <section class="card viz" aria-labelledby="h-earn">
@@ -1694,8 +1791,14 @@
           <button class="small" data-go="#/settings/tax">${taxSetUp ? 'Tax settings' : 'Set up'}</button>
         </div>
         ${taxSetUp ? '' : `<p class="note-box">Add your yearly salary and expenses in <a href="#" data-go="#/settings/tax">Settings</a> for an accurate figure. Until then the estimate assumes locum work is your only income.</p>`}
+        ${needExpected ? `<form class="note-box" id="expected-form">
+          <label for="expected-in"><strong>What do you expect to earn from locum work this tax year?</strong></label>
+          <p>${noRate ? 'Without this, the app can’t tell you how much to put aside.' : 'Until you enter this, the figure below only counts what you’ve logged so far, so it’s likely to be too low.'} A rough figure is fine.</p>
+          <div class="row"><input id="expected-in" type="number" inputmode="decimal" step="1" min="1" required placeholder="£ for ${tyLabel(dashYear)}">
+          <button class="primary" type="submit">Work it out</button></div>
+        </form>` : ''}
         <div class="tax-sum">
-          <div class="rate-big"><span class="muted">Set aside</span><strong>${pct(plan.rate)}</strong><span class="muted">of every £ you invoice</span></div>
+          <div class="rate-big"><span class="muted">Set aside</span><strong>${noRate ? '–' : pct(plan.rate)}</strong><span class="muted">of every £ you invoice</span></div>
           <dl class="tax-lines">
             <div><dt>Locum income${plan.basis > earned ? ' (expected)' : ''}</dt><dd>${money(plan.basis)}</dd></div>
             <div><dt>Less expenses${plan.logged ? ` (<a href="#" data-go="#/expenses">${money(plan.logged)} logged</a>${num(s.taxExpenses) ? ` + ${money(num(s.taxExpenses))} other` : ''})` : ''}</dt><dd>−${money(Math.min(plan.expenses, plan.basis))}</dd></div>
@@ -1703,7 +1806,7 @@
             <div><dt>Salary (taxed through PAYE)</dt><dd>${money(num(s.taxSalary))}</dd></div>
             <div><dt>Extra income tax</dt><dd>${money(plan.incomeTax)}</dd></div>
             <div><dt>Class 4 National Insurance</dt><dd>${money(plan.ni)}</dd></div>
-            <div class="grand"><dt>Set aside for ${money(earned)} logged</dt><dd>${money(plan.total)}</dd></div>
+            <div class="grand"><dt>Set aside for ${money(earned)} logged</dt><dd>${aside(plan.total)}</dd></div>
           </dl>
         </div>
         ${plan.override ? `<p class="muted small-note">Using your fixed rate of ${pct(plan.rate)} from Settings (the estimate would be ${pct(plan.basis ? (plan.incomeTax + plan.ni) / plan.basis : 0)}).</p>` : ''}
@@ -1712,7 +1815,7 @@
         <h4 class="sub">By month</h4>
         <table class="tax-table">
           <thead><tr><th>Month</th><th class="num">Earned</th><th class="num">Set aside</th></tr></thead>
-          <tbody>${byMonth.filter((r) => r.total).map((r) => `<tr><td>${esc(monthLong(r.ym))}</td><td class="num">${money(r.total)}</td><td class="num"><strong>${money(round2(r.total * plan.rate))}</strong></td></tr>`).join('') || '<tr><td colspan="3" class="muted">Nothing logged in this tax year yet.</td></tr>'}</tbody>
+          <tbody>${byMonth.filter((r) => r.total).map((r) => `<tr><td>${esc(monthLong(r.ym))}</td><td class="num">${money(r.total)}</td><td class="num"><strong>${aside(round2(r.total * plan.rate))}</strong></td></tr>`).join('') || '<tr><td colspan="3" class="muted">Nothing logged in this tax year yet.</td></tr>'}</tbody>
         </table>
 
         <h4 class="sub">By invoice</h4>
@@ -1720,9 +1823,9 @@
           <thead><tr><th>Invoice</th><th>Practice</th><th>Status</th><th class="num">Amount</th><th class="num">Set aside</th></tr></thead>
           <tbody>${inYear.filter((e) => e.inv).sort((a, b) => b.date.localeCompare(a.date)).map((e) => {
             const c = clientById(e.inv.clientId), st = statusOf(e.inv);
-            return `<tr class="clickable" data-inv="${esc(e.inv.id)}" tabindex="0" role="link" aria-label="${esc(e.inv.number)}, set aside ${esc(money(round2(e.amount * plan.rate)))}">
+            return `<tr class="clickable" data-inv="${esc(e.inv.id)}" tabindex="0" role="link" aria-label="${esc(e.inv.number)}, set aside ${noRate ? 'not worked out' : esc(money(round2(e.amount * plan.rate)))}">
               <td><strong>${esc(e.inv.number)}</strong><div class="muted sm">${fmtDate(e.date)}</div></td><td>${c ? esc(c.name) : '<span class="muted">No practice</span>'}</td>
-              <td><span class="badge ${st}">${st}</span></td><td class="num">${money(e.amount)}</td><td class="num"><strong>${money(round2(e.amount * plan.rate))}</strong></td></tr>`;
+              <td><span class="badge ${st}">${st}</span></td><td class="num">${money(e.amount)}</td><td class="num"><strong>${aside(round2(e.amount * plan.rate))}</strong></td></tr>`;
           }).join('')}</tbody>
         </table>` : '<p class="muted">No invoices in this tax year yet.</p>'}
 
@@ -1732,12 +1835,20 @@
           <tbody>${years.slice().reverse().map((y) => {
             const e = all.filter((x) => taxYearOf(x.date) === y).reduce((a, x) => a + x.amount, 0);
             const p = taxPlan(e, y);
-            return `<tr class="${y === dashYear ? 'cur' : ''}"><td>${tyLabel(y)}</td><td class="num">${money(e)}</td><td class="num">${pct(p.rate)}</td><td class="num"><strong>${money(p.total)}</strong></td></tr>`;
+            return `<tr class="${y === dashYear ? 'cur' : ''}"><td>${tyLabel(y)}</td><td class="num">${money(e)}</td><td class="num">${noRate && y === dashYear ? '–' : pct(p.rate)}</td><td class="num"><strong>${y === dashYear ? aside(p.total) : money(p.total)}</strong></td></tr>`;
           }).join('')}</tbody>
         </table>
         <p class="muted small-note">Other years use this year’s salary and other expenses, plus what you logged in that year.</p>
       </section>`;
 
+    const expForm = app.querySelector('#expected-form');
+    if (expForm) expForm.onsubmit = (e) => {
+      e.preventDefault();
+      s.taxExpected = Math.max(0, num(app.querySelector('#expected-in').value));
+      save(); renderDashboard();
+    };
+    const toExpected = app.querySelector('#to-expected');
+    if (toExpected) toExpected.onclick = (e) => { e.preventDefault(); app.querySelector('#expected-in').focus(); };
     app.querySelector('#ty-prev').onclick = () => { dashYear--; renderDashboard(); };
     app.querySelector('#ty-next').onclick = () => { dashYear++; renderDashboard(); };
     app.querySelectorAll('tr[data-inv]').forEach((tr) => tr.onclick = () => go('#/invoice/' + tr.dataset.inv));
@@ -1908,11 +2019,14 @@
     const dates = state.shifts.filter((sh) => sh.invoiceId === inv.id).map((sh) => sh.date);
     const periods = dates.length ? periodsOf(dates)
       : [{ from: (inv.period && inv.period.from) || inv.issueDate, to: (inv.period && inv.period.to) || inv.issueDate }];
+    // Each session has its own ten weeks, so the form is due by the first one's cut-off.
+    const first = periods[0].from;
     const last = periods[periods.length - 1].to;
     return Object.assign(pensionBoxes(t.fee), {
-      inv, client: clientById(inv.clientId), periods, last,
-      month: periods[0].from.slice(0, 7),
-      deadline: addDays(last, 70), // the 10-week rule
+      inv, client: clientById(inv.clientId), periods, first, last,
+      month: first.slice(0, 7),
+      deadline: addDays(first, 70), // the 10-week rule, for the earliest session
+      lastDeadline: addDays(last, 70), // after this, every session is too old
       paidOn: inv.status === 'paid' ? inv.paidDate || '' : '',
     });
   }
@@ -2052,7 +2166,7 @@
         ['Work done for', c.name], ['NHS Pension Scheme EA code', c.eaCode],
         ['Practice address', (c.address || '').replace(/\s*\n\s*/g, ', ')],
       ] },
-      { title: 'Deadlines', note: `Submit by ${fmtSlash(f.deadline)}: NHS Pensions rejects locum work that ended more than 10 weeks ago. Pay the employee and employer contributions to NHS England/PCSE (or your LHB) by the 7th of the month after you are paid. In England, submit on PCSE Online; the practice approves Part 2 there. This is a summary of the values to enter, prepared with Locum GP Invoice. It is not the official NHS Pensions form.` },
+      { title: 'Deadlines', note: `Submit by ${fmtSlash(f.deadline)}: NHS Pensions rejects locum work that ended more than 10 weeks ago.${f.first !== f.last ? ` The date is counted from the first session, ${fmtSlash(f.first)}, because each session has its own 10 weeks.` : ''} Pay the employee and employer contributions to NHS England/PCSE (or your LHB) by the 7th of the month after you are paid. In England, submit on PCSE Online; the practice approves Part 2 there. This is a summary of the values to enter, prepared with Locum GP. It is not the official NHS Pensions form.` },
     ]);
   }
 
@@ -2080,7 +2194,7 @@
         ['Grand total of employee and employer contributions (g + h)', m(d.i), 'i'],
         ['Cumulative freelance GP locum pensionable income this year', m(d.j), 'j'],
       ], note: 'Boxes c to f (added years, MPAVCs, additional pension, ERRBO) are not included: add them if you pay any.' },
-      { title: 'Paying', note: `Pay ${pdfText(money(d.i, 'GBP'))} to NHS England/PCSE (or your LHB) by ${d.payBy ? fmtSlash(d.payBy) : 'the 7th of the month after you are paid'}, quoting the UPR. Every Form A must be in within 10 weeks of the work. Check your tier at year end: you pay arrears or get a refund if it changes. Prepared with Locum GP Invoice; not the official NHS Pensions form.` },
+      { title: 'Paying', note: `Pay ${pdfText(money(d.i, 'GBP'))} to NHS England/PCSE (or your LHB) by ${d.payBy ? fmtSlash(d.payBy) : 'the 7th of the month after you are paid'}, quoting the UPR. Every Form A must be in within 10 weeks of the work. Check your tier at year end: you pay arrears or get a refund if it changes. Prepared with Locum GP; not the official NHS Pensions form.` },
     ]);
   }
 
@@ -2126,7 +2240,8 @@
     const missing = missingPensionDetails();
     const badge = (f) => {
       if (f.inv.pensionSubmitted) return '<span class="badge paid">Submitted</span>';
-      if (t > f.deadline) return '<span class="badge plain overdue">Over 10 weeks</span>';
+      if (t > f.lastDeadline) return '<span class="badge plain overdue">Over 10 weeks</span>';
+      if (t > f.deadline) return '<span class="badge plain overdue">Part over 10 weeks</span>';
       const left = Math.round((dateOf(f.deadline) - dateOf(t)) / DAY_MS);
       return `<span class="badge plain ${left <= 14 ? 'sent' : ''}">Submit by ${esc(fmtDate(f.deadline))}</span>`;
     };
@@ -2160,6 +2275,9 @@
             ${badge(f)}
           </div>
           <p class="muted forma-dates">${f.periods.map((p) => esc(p.from === p.to ? fmtDate(p.from) : fmtDate(p.from) + ' – ' + fmtDate(p.to))).join(' · ')}</p>
+          ${f.first !== f.last && !f.inv.pensionSubmitted ? `<p class="muted sm forma-dates">${t > f.lastDeadline ? 'Every session on this form is over 10 weeks old.'
+            : t > f.deadline ? `Work before ${esc(fmtDate(addDays(t, -70)))} is over 10 weeks old. Ask PCSE about it, and submit the rest now.`
+            : `Counted from your first session, ${esc(fmtDate(f.first))}. Each session has its own 10 weeks.`}</p>` : ''}
           <dl class="boxes">
             <div><dt>Box 1 · Fee</dt><dd>${money(f.fee)}</dd></div>
             <div><dt>Box 2 · Pensionable pay (90%)</dt><dd>${money(f.pay)}</dd></div>
@@ -2229,16 +2347,27 @@
 
   // ---------- Expenses and mileage ----------
   // Costs are allowable against tax in the tax year they fall in. Mileage uses HMRC's approved
-  // mileage allowance payments (AMAP): for a car or van, 45p a mile for the first 10,000 business
-  // miles in the tax year and 25p after; motorcycles 24p; bicycles 20p.
+  // mileage rates. For a car or van, the first 10,000 business miles in the tax year get the higher
+  // rate; motorcycles 24p; bicycles 20p.
+  // 55p from 6 April 2026: https://www.gov.uk/government/publications/increase-to-approved-mileage-allowance-payments-amaps-and-self-employed-simplified-mileage-rates
+  // 35p above 10,000 miles from 6 April 2027: announced at Budget 2026. Check it once the Finance Act passes.
 
   const EXP_CATS = [
     'Indemnity / medical defence', 'GMC, BMA and professional fees', 'Training, courses and CPD',
     'Equipment and medical supplies', 'Parking, tolls and fares', 'Phone and internet', 'Accountancy',
     'Locum chambers or agency fees', 'Use of home as office', 'Other',
   ];
-  const AMAP = { car: { label: 'Car or van', first: 0.45, after: 0.25 }, motorcycle: { label: 'Motorcycle', first: 0.24, after: 0.24 },
-    bicycle: { label: 'Bicycle', first: 0.20, after: 0.20 } };
+  // Each rate applies to journeys on or after its date. Newest first.
+  const AMAP = {
+    car: { label: 'Car or van', rates: [
+      { from: '2027-04-06', first: 0.55, after: 0.35 },
+      { from: '2026-04-06', first: 0.55, after: 0.25 },
+      { from: '', first: 0.45, after: 0.25 },
+    ] },
+    motorcycle: { label: 'Motorcycle', rates: [{ from: '', first: 0.24, after: 0.24 }] },
+    bicycle: { label: 'Bicycle', rates: [{ from: '', first: 0.20, after: 0.20 }] },
+  };
+  const amapRate = (v, date) => v.rates.find((r) => date >= r.from);
   const AMAP_LIMIT = 10000;
 
   const expInvoice = (e) => (e.invoiceId ? invoiceById(e.invoiceId) : null);
@@ -2265,7 +2394,8 @@
       if (e.kind === 'mileage') {
         const m = Math.max(0, num(e.miles));
         const atFirst = Math.max(0, Math.min(m, AMAP_LIMIT - miles));
-        value = round2(atFirst * v.first + (m - atFirst) * v.after);
+        const r = amapRate(v, e.date);
+        value = round2(atFirst * r.first + (m - atFirst) * r.after);
         miles += m; mileage += value;
       } else {
         value = round2(Math.max(0, num(e.amount)));
@@ -2289,6 +2419,7 @@
     const years = [...new Set(state.expenses.map((e) => taxYearOf(e.date)).concat(taxYearOf(today())))].sort((a, b) => a - b);
     const months = [...new Set(yr.entries.map((e) => e.date.slice(0, 7)))].sort().reverse();
     const v = yr.vehicle;
+    const vr = amapRate(v, `${y}-04-06`);
 
     app.innerHTML = `
       <div class="dash-head">
@@ -2336,7 +2467,7 @@
           <div><dt>Mileage: ${esc(fmtMiles(yr.miles))} (${esc(v.label.toLowerCase())}, HMRC rates)</dt><dd>${money(yr.mileage)}</dd></div>
           <div class="grand"><dt>Total allowable</dt><dd>${money(yr.allowable)}</dd></div>
         </dl>
-        <p class="muted small-note">Mileage is valued at ${Math.round(v.first * 100)}p a mile${v.first !== v.after ? ` for the first 10,000 miles in the tax year, then ${Math.round(v.after * 100)}p` : ''}. Claiming mileage replaces the actual running costs of the vehicle. Travel from home to a practice counts as business travel for most locums, but check with your accountant. Mileage and expenses a practice pays you back are income too: they’re already in your invoices.</p>
+        <p class="muted small-note">Mileage is valued at ${Math.round(vr.first * 100)}p a mile${vr.first !== vr.after ? ` for the first 10,000 miles in the tax year, then ${Math.round(vr.after * 100)}p` : ''}.${v.rates.some((r) => r.from.slice(0, 4) === String(y)) ? ` That rate starts on 6 April ${y}: earlier journeys use the old one.` : ''} Claiming mileage replaces the actual running costs of the vehicle. Travel from home to a practice counts as business travel for most locums, but check with your accountant. Mileage and expenses a practice pays you back are income too: they’re already in your invoices.</p>
         <div class="row"><button id="exp-csv">${icon('download')}<span>Export ${tyLabel(y)} as CSV</span></button>
           <button class="small" data-go="#/settings/tax">Vehicle and tax settings</button></div>
       </section>` : ''}`;
@@ -2540,10 +2671,10 @@
             ${field('taxSalary', 'Yearly salary before tax (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="0"')}
             ${field('taxExpenses', 'Other yearly expenses you don’t log (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Logged expenses and mileage are added"')}
             <label>Vehicle for mileage<select name="vehicle">${Object.keys(AMAP).map((k) => `<option value="${k}" ${k === (s.vehicle || 'car') ? 'selected' : ''}>${AMAP[k].label}</option>`).join('')}</select></label>
-            ${field('taxExpected', 'Expected locum income this year (£, optional)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="Leave empty to use what you log"')}
+            ${field('taxExpected', 'Expected locum income this tax year (£)', 'number', 'inputmode="decimal" step="1" min="0" placeholder="A rough figure is fine"')}
             ${field('taxOverride', 'Fixed set-aside rate (%, optional)', 'number', 'inputmode="decimal" step="0.1" min="0" max="100" placeholder="Leave empty to estimate"')}
           </div>
-          <p class="muted small-note">The estimate uses England, Wales and Northern Ireland income tax and Class 4 National Insurance (2024/25 to 2027/28 rates). Early in the year, an expected income gives a steadier rate. Scottish taxpayer, or your accountant gave you a figure? Set a fixed rate.</p>
+          <p class="muted small-note">The estimate uses England, Wales and Northern Ireland income tax and Class 4 National Insurance (2024/25 to 2027/28 rates). Without your expected income, the estimate only counts what you’ve logged so far, so it starts near zero each April. Update it every tax year. Scottish taxpayer, or your accountant gave you a figure? Set a fixed rate.</p>
         </section>
 
         <section class="card" id="pension">
@@ -2573,7 +2704,8 @@
       </form>
       <div class="card">
         <h3 style="margin-top:0">Your data</h3>
-        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it. Export a backup now and then to keep your own copy.' : 'Everything is stored on this device only. Back up to keep your own copy: on iPhone, choose <strong>Save to Files</strong> and pick your folder.'}</p>
+        <p class="muted">${HOSTED ? 'Your data is saved privately to your account and syncs to any device where you open this page. Only you can see it. Export a backup now and then to keep your own copy.' : 'Everything is stored on this device only. The browser can clear it, and we can’t get it back, so keep a backup: on iPhone, choose <strong>Save to Files</strong> and pick your folder.'}</p>
+        ${!HOSTED && IOS_TAB ? '<p class="note-box warn">You’re using the app in a browser tab. iPhone and iPad can clear a website’s data if you don’t open it for a week. Tap Share, then <strong>Add to Home Screen</strong>. The Home Screen app starts empty, so export a backup here first and import it there.</p>' : ''}
         ${HOSTED ? '' : `<div class="row backup-row">
           <label>Remind me to back up<select id="backup-every">
             ${[[7, 'Every week'], [14, 'Every 2 weeks'], [30, 'Every month'], [0, 'Never']].map(([v, t]) => `<option value="${v}"${backup.meta.every === v ? ' selected' : ''}>${t}</option>`).join('')}
@@ -2700,6 +2832,10 @@
     </div>`;
   }
 
-  route();
-  cloud.connect();
+  mirror.start().then((used) => {
+    route();
+    askToKeep();
+    if (used && backup.hasData()) toast('Your records were restored from the second copy on this device.');
+    cloud.connect();
+  });
 })();
